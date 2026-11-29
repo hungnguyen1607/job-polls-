@@ -27,7 +27,8 @@ public sealed class StoreReader
             SELECT key, source, company, title, location, posted_at, url,
                    first_seen, last_seen, open, region, simhash
             FROM postings
-            WHERE ($region IS NULL OR region = $region)
+            WHERE (dup_of IS NULL OR dup_of NOT IN (SELECT key FROM postings))
+              AND ($region IS NULL OR region = $region)
               AND ($q IS NULL OR lower(company) LIKE $like OR lower(title) LIKE $like OR lower(location) LIKE $like)
             ORDER BY first_seen DESC
             LIMIT $limit
@@ -71,7 +72,7 @@ public sealed class StoreReader
                    COALESCE(SUM(open), 0),
                    COALESCE(SUM(CASE WHEN region='canada' THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN region='us' THEN 1 ELSE 0 END), 0)
-            FROM postings
+            FROM postings WHERE (dup_of IS NULL OR dup_of NOT IN (SELECT key FROM postings))
             """;
         using var reader = cmd.ExecuteReader();
         reader.Read();

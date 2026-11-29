@@ -2647,7 +2647,8 @@ async def check_interninsider(timeout: float) -> list[dict[str, Any]]:
 SIMPLIFYJOBS_URL = "https://simplify.jobs/jobs?type=Internship&functions=Software+Engineering&sort=updated"
 SIMPLIFYJOBS_SEARCH = "https://js-ha.simplify.jobs/multi_search?use_cache=true&cache_ttl=120"
 SIMPLIFYJOBS_FUNCTIONS = ("Software Engineering", "Full-Stack Engineering", "Backend Engineering",
-                          "Frontend Engineering", "DevOps Engineering", "Systems Software Engineering")
+                          "Frontend Engineering", "DevOps & Infrastructure", "Systems Software Engineering",
+                          "AI Application Engineering")
 SIMPLIFYJOBS_FILTER = ("type:=[`Internship`] && functions:=[" + ", ".join(f"`{f}`" for f in SIMPLIFYJOBS_FUNCTIONS)
                        + "] && physical_countries:=[`United States`, `Canada`]")
 SIMPLIFYJOBS_PER_PAGE = 250

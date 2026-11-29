@@ -36,7 +36,45 @@ public sealed record StoredPosting(
     string LastSeen,
     bool Open,
     string Region,
-    ulong SimHash);
+    ulong SimHash,
+    string CompanyKey = "",
+    string? DupOf = null);
+
+public static class DedupBucket
+{
+    /// <summary>
+    /// The group of postings that may be compared for near-duplicates: same company, same region and same
+    /// city. The same title at two different cities (or a US and a Canadian office) are different jobs, so
+    /// they never share a bucket. A posting with no company or no city falls back to its own key, so it
+    /// is never treated as a duplicate of anything. Wrongly separating copies is harmless; wrongly merging
+    /// different jobs would hide them.
+    /// </summary>
+    public static string For(string companyKey, string company, string key, string? location)
+    {
+        var who = !string.IsNullOrWhiteSpace(companyKey) ? companyKey.Trim().ToLowerInvariant()
+                : !string.IsNullOrWhiteSpace(company) ? "name:" + company.Trim().ToLowerInvariant()
+                : "";
+        var city = City(location);
+        if (who.Length == 0 || city.Length == 0) return "key:" + key;
+        return $"{who}|{RegionDetector.Classify(location)}|{city}";
+    }
+
+    /// <summary>Lower-cased text before the first comma or "·", letters and digits only.</summary>
+    public static string City(string? location)
+    {
+        if (string.IsNullOrWhiteSpace(location)) return "";
+        var end = location.IndexOfAny([',', '·', '|', ';']);
+        var head = end >= 0 ? location[..end] : location;
+        var sb = new System.Text.StringBuilder();
+        foreach (var ch in head)
+        {
+            if (char.IsLetterOrDigit(ch)) sb.Append(char.ToLowerInvariant(ch));
+            else if (char.IsWhiteSpace(ch) && sb.Length > 0 && sb[^1] != ' ') sb.Append(' ');
+        }
+
+        return sb.ToString().Trim();
+    }
+}
 
 public static class RegionDetector
 {

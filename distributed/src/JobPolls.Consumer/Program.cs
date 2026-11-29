@@ -15,7 +15,8 @@ var store = new Store(options.Store);
 store.Init();
 
 var seenKeys = store.LoadKeys();
-var seenHashes = store.LoadSimHashes();
+var dedup = new CompanyDedup(options.Threshold);
+foreach (var (bucket, key, hash) in store.LoadCanonicals()) dedup.Seed(bucket, key, hash);
 var statsKey = "jobs:stats";
 
 try
@@ -69,38 +70,52 @@ while (processed < options.Count)
 
     if (events.Count == 0) continue;
 
-    // Native batch pass: normalize + SimHash + intra-batch near-dup (C++ arena, no per-item alloc).
-    var titles = events.Select(e => e.Event.Title).ToArray();
-    var (intraDup, hashes) = NativeDedup.DedupBatch(titles, options.Threshold);
-    NativeDedup.ArenaReset();
+    // Keys already stored are updates (last_seen / open / url) and keep their stored dedup link.
+    // New keys are classified within their own company; near-duplicates are stored with dup_of set, never dropped.
+    var freshIdx = new List<int>();
+    var batchKeys = new HashSet<string>(StringComparer.Ordinal);
+    for (var i = 0; i < events.Count; i++)
+    {
+        var k = events[i].Event.Key;
+        if (!seenKeys.Contains(k) && batchKeys.Add(k)) freshIdx.Add(i);
+    }
 
+    var classified = dedup.Classify(freshIdx
+        .Select(i => new DedupItem(
+            DedupBucket.For(events[i].Event.CompanyKey, events[i].Event.Company, events[i].Event.Key, events[i].Event.Location),
+            events[i].Event.Key,
+            events[i].Event.Title))
+        .ToList());
+    var resultAt = new Dictionary<int, DedupResult>();
+    for (var j = 0; j < freshIdx.Count; j++) resultAt[freshIdx[j]] = classified[j];
+
+    var linked = 0;
     for (var i = 0; i < events.Count; i++)
     {
         var (entry, evt) = events[i];
-
-        if (intraDup[i] || seenHashes.Contains(hashes[i]) || !seenKeys.Add(evt.Key))
-        {
-            duplicates++;
-            await redis.StreamAcknowledgeAsync(options.Stream, options.Group, entry.Id);
-            continue;
-        }
+        var isNew = resultAt.TryGetValue(i, out var result);
+        var bucket = DedupBucket.For(evt.CompanyKey, evt.Company, evt.Key, evt.Location);
 
         try
         {
             var stored = new StoredPosting(
                 evt.Key, evt.Source, evt.Company, evt.Title, evt.Location,
                 evt.PostedAt, evt.Url, evt.FirstSeen, evt.LastSeen, evt.Open,
-                RegionDetector.Classify(evt.Location), hashes[i]);
+                RegionDetector.Classify(evt.Location),
+                isNew ? result.Hash : 0, bucket, isNew ? result.DupOf : null);
 
             store.Upsert(stored);
-            seenHashes.Add(hashes[i]);
+            seenKeys.Add(evt.Key);
             await redis.StreamAcknowledgeAsync(options.Stream, options.Group, entry.Id);
             processed++;
+            if (isNew && result.DupOf is not null) { duplicates++; linked++; }
         }
         catch (Exception ex)
         {
             errors++;
             Console.Error.WriteLine($"store failed {evt.Key}: {ex.Message}");
+            // Not stored, so it must not stay registered as a canonical posting.
+            if (isNew && result.DupOf is null) dedup.Forget(bucket, evt.Key);
         }
     }
 
@@ -110,11 +125,11 @@ while (processed < options.Count)
     await redis.HashSetAsync(statsKey, "lastEventMs", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
     if (events.Count > 0)
-        Console.WriteLine($"[{options.Name}] +{events.Count - intraDup.Count(x => x)} stored, {intraDup.Count(x => x)} intra-batch dup, total={processed}");
+        Console.WriteLine($"[{options.Name}] {events.Count} stored ({linked} linked as near-dup), total={processed}");
 }
 
 Console.WriteLine(
-    $"consumer[{options.Name}] done: stored={processed} duplicates={duplicates} errors={errors} " +
+    $"consumer[{options.Name}] done: stored={processed} linked-duplicates={duplicates} errors={errors} " +
     $"arena={NativeDedup.ArenaBytes}B");
 return 0;
 

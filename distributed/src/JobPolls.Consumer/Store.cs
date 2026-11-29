@@ -3,7 +3,7 @@ using Microsoft.Data.Sqlite;
 
 namespace JobPolls.Consumer;
 
-/// <summary>Consumer-owned store. SQLite by default; swap for Postgres in a later step.</summary>
+/// <summary>Consumer-owned store. SQLite by default; swap for Postgres in a later step. Rows are never deleted: near-duplicates are stored with dup_of set.</summary>
 public sealed class Store
 {
     private readonly string _connectionString;
@@ -25,12 +25,20 @@ public sealed class Store
             CREATE TABLE IF NOT EXISTS postings (
                 key TEXT PRIMARY KEY, source TEXT, company TEXT, title TEXT, location TEXT,
                 posted_at TEXT, url TEXT, first_seen TEXT, last_seen TEXT, open INTEGER,
-                region TEXT, simhash INTEGER
+                region TEXT, simhash INTEGER, company_key TEXT, dup_of TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_postings_region ON postings(region);
             CREATE INDEX IF NOT EXISTS idx_postings_first_seen ON postings(first_seen);
             """;
         cmd.ExecuteNonQuery();
+
+        // A store created by the old consumer has no company_key/dup_of. Never alter it in place:
+        // refuse, so the old file stays untouched and a new store is used instead.
+        using var check = conn.CreateCommand();
+        check.CommandText = "SELECT COUNT(*) FROM pragma_table_info('postings') WHERE name IN ('company_key','dup_of')";
+        if (Convert.ToInt64(check.ExecuteScalar()) != 2)
+            throw new InvalidOperationException(
+                "store uses the old schema (no company_key/dup_of). Leave it as is and point --store at a new file.");
     }
 
     public HashSet<string> LoadKeys()
@@ -44,15 +52,16 @@ public sealed class Store
         return keys;
     }
 
-    public HashSet<ulong> LoadSimHashes()
+    /// <summary>Canonical postings (dup_of is null) with their company bucket and SimHash, for seeding the dedup index.</summary>
+    public List<(string Bucket, string Key, ulong Hash)> LoadCanonicals()
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT simhash FROM postings WHERE simhash IS NOT NULL";
-        var hashes = new HashSet<ulong>();
+        cmd.CommandText = "SELECT company_key, key, simhash FROM postings WHERE dup_of IS NULL AND simhash IS NOT NULL AND company_key IS NOT NULL";
+        var rows = new List<(string, string, ulong)>();
         using var reader = cmd.ExecuteReader();
-        while (reader.Read()) hashes.Add((ulong)reader.GetInt64(0));
-        return hashes;
+        while (reader.Read()) rows.Add((reader.GetString(0), reader.GetString(1), unchecked((ulong)reader.GetInt64(2))));
+        return rows;
     }
 
     public void Upsert(StoredPosting p)
@@ -61,14 +70,14 @@ public sealed class Store
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO postings
-                (key, source, company, title, location, posted_at, url, first_seen, last_seen, open, region, simhash)
+                (key, source, company, title, location, posted_at, url, first_seen, last_seen, open, region, simhash, company_key, dup_of)
             VALUES
-                ($key, $source, $company, $title, $location, $posted_at, $url, $first_seen, $last_seen, $open, $region, $simhash)
+                ($key, $source, $company, $title, $location, $posted_at, $url, $first_seen, $last_seen, $open, $region, $simhash, $company_key, $dup_of)
             ON CONFLICT(key) DO UPDATE SET
                 source=excluded.source, company=excluded.company, title=excluded.title,
                 location=excluded.location, posted_at=COALESCE(excluded.posted_at, postings.posted_at),
                 url=excluded.url, last_seen=excluded.last_seen, open=excluded.open,
-                region=excluded.region, simhash=excluded.simhash
+                region=excluded.region
             """;
         cmd.Parameters.AddWithValue("$key", p.Key);
         cmd.Parameters.AddWithValue("$source", p.Source);
@@ -82,6 +91,8 @@ public sealed class Store
         cmd.Parameters.AddWithValue("$open", p.Open ? 1 : 0);
         cmd.Parameters.AddWithValue("$region", p.Region);
         cmd.Parameters.AddWithValue("$simhash", unchecked((long)p.SimHash));
+        cmd.Parameters.AddWithValue("$company_key", p.CompanyKey);
+        cmd.Parameters.AddWithValue("$dup_of", (object?)p.DupOf ?? DBNull.Value);
         cmd.ExecuteNonQuery();
     }
 
@@ -94,7 +105,7 @@ public sealed class Store
                    COALESCE(SUM(open), 0),
                    COALESCE(SUM(CASE WHEN region='canada' THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN region='us' THEN 1 ELSE 0 END), 0)
-            FROM postings
+            FROM postings WHERE dup_of IS NULL
             """;
         using var reader = cmd.ExecuteReader();
         reader.Read();
