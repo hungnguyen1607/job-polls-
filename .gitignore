@@ -130,7 +130,7 @@ workday_discovery_*.csv
 # personal job applications (tailored resumes + tracker)
 applications/
 
-# personal files and other people's data — never publish
+# personal files
 cv/
 profile.json
 Hung Nguyen Resume*
