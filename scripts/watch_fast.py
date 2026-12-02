@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""High-yield internship lists, every 3 min.
+"""High-yield internship lists, every 1 min.
 
 These are cheap GitHub/JSON lists that surface a lot of postings per pass. They used to
 share big_ats's child-process slots with slow browser/ATS passes, so a 10-30 min careers,
 ADP, or Paycom pass could delay a new posting by a full cycle. Running them in their own
-watcher gives them dedicated slots and a 3-minute cadence.
+watcher gives them dedicated slots and a 1-minute cadence.
 
 Writes into engineering-ats/US_internships.csv and canada_internships.csv (shared with the
 other watch_*.py scripts). See scripts/internship_core.py for the filter and output format.
@@ -26,4 +26,4 @@ SOURCES = [
 ]
 
 if __name__ == "__main__":
-    run_group("fast", SOURCES, interval_minutes=3, description=__doc__)
+    run_group("fast", SOURCES, interval_minutes=1, description=__doc__)

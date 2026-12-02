@@ -58,7 +58,12 @@ while (processed < options.Count)
             var payload = Field(entry, "payload");
             var evt = JsonSerializer.Deserialize<PostingEvent>(payload);
             if (evt is not null) events.Add((entry, evt));
-            else errors++;
+            else
+            {
+                errors++;
+                Console.Error.WriteLine($"null event payload {entry.Id}");
+                await redis.StreamAcknowledgeAsync(options.Stream, options.Group, entry.Id);
+            }
         }
         catch (Exception ex)
         {
@@ -89,43 +94,78 @@ while (processed < options.Count)
     var resultAt = new Dictionary<int, DedupResult>();
     for (var j = 0; j < freshIdx.Count; j++) resultAt[freshIdx[j]] = classified[j];
 
-    var linked = 0;
+    var storedList = new List<(StoredPosting Posting, RedisValue EntryId, bool IsNew, DedupResult Result, string Bucket)>();
+    var batchLinked = 0;
+
     for (var i = 0; i < events.Count; i++)
     {
         var (entry, evt) = events[i];
         var isNew = resultAt.TryGetValue(i, out var result);
         var bucket = DedupBucket.For(evt.CompanyKey, evt.Company, evt.Key, evt.Location);
 
-        try
-        {
-            var stored = new StoredPosting(
-                evt.Key, evt.Source, evt.Company, evt.Title, evt.Location,
-                evt.PostedAt, evt.Url, evt.FirstSeen, evt.LastSeen, evt.Open,
-                RegionDetector.Classify(evt.Location),
-                isNew ? result.Hash : 0, bucket, isNew ? result.DupOf : null);
+        var stored = new StoredPosting(
+            evt.Key, evt.Source, evt.Company, evt.Title, evt.Location,
+            evt.PostedAt, evt.Url, evt.FirstSeen, evt.LastSeen, evt.Open,
+            RegionDetector.Classify(evt.Location),
+            isNew ? result.Hash : 0, bucket, isNew ? result.DupOf : null);
 
-            store.Upsert(stored);
-            seenKeys.Add(evt.Key);
-            await redis.StreamAcknowledgeAsync(options.Stream, options.Group, entry.Id);
-            processed++;
-            if (isNew && result.DupOf is not null) { duplicates++; linked++; }
-        }
-        catch (Exception ex)
+        storedList.Add((stored, entry.Id, isNew, result, bucket));
+    }
+
+    var batchProcessed = 0;
+    var batchDuplicates = 0;
+
+    try
+    {
+        store.UpsertBatch(storedList.Select(s => s.Posting).ToList());
+        foreach (var item in storedList)
         {
-            errors++;
-            Console.Error.WriteLine($"store failed {evt.Key}: {ex.Message}");
-            // Not stored, so it must not stay registered as a canonical posting.
-            if (isNew && result.DupOf is null) dedup.Forget(bucket, evt.Key);
+            seenKeys.Add(item.Posting.Key);
+            await redis.StreamAcknowledgeAsync(options.Stream, options.Group, item.EntryId);
+            batchProcessed++;
+            if (item.IsNew && item.Result.DupOf is not null)
+            {
+                batchDuplicates++;
+                batchLinked++;
+            }
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"batch upsert failed, falling back to per-row upsert: {ex.Message}");
+        foreach (var item in storedList)
+        {
+            try
+            {
+                store.Upsert(item.Posting);
+                seenKeys.Add(item.Posting.Key);
+                await redis.StreamAcknowledgeAsync(options.Stream, options.Group, item.EntryId);
+                batchProcessed++;
+                if (item.IsNew && item.Result.DupOf is not null)
+                {
+                    batchDuplicates++;
+                    batchLinked++;
+                }
+            }
+            catch (Exception rowEx)
+            {
+                errors++;
+                Console.Error.WriteLine($"store failed {item.Posting.Key}: {rowEx.Message}");
+                if (item.IsNew && item.Result.DupOf is null) dedup.Forget(item.Bucket, item.Posting.Key);
+            }
         }
     }
 
-    await redis.HashSetAsync(statsKey, "events", processed);
-    await redis.HashSetAsync(statsKey, "duplicates", duplicates);
-    await redis.HashSetAsync(statsKey, "errors", errors);
+    processed += batchProcessed;
+    duplicates += batchDuplicates;
+
+    if (batchProcessed > 0) await redis.HashIncrementAsync(statsKey, "events", batchProcessed);
+    if (batchDuplicates > 0) await redis.HashIncrementAsync(statsKey, "duplicates", batchDuplicates);
+    if (errors > 0) await redis.HashSetAsync(statsKey, "errors", errors);
     await redis.HashSetAsync(statsKey, "lastEventMs", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
     if (events.Count > 0)
-        Console.WriteLine($"[{options.Name}] {events.Count} stored ({linked} linked as near-dup), total={processed}");
+        Console.WriteLine($"[{options.Name}] {events.Count} processed ({batchLinked} linked as near-dup), total={processed}");
 }
 
 Console.WriteLine(

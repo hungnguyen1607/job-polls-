@@ -12,6 +12,7 @@ var streamName = Environment.GetEnvironmentVariable("JOBPOLLS_STREAM") ?? "jobs:
 builder.Services.AddSingleton(new StoreReader(storePath));
 builder.Services.AddSingleton<Broadcaster>();
 builder.Services.AddHostedService<StreamRelay>();
+builder.Services.AddSingleton<IConnectionMultiplexer>(_ => ConnectionMultiplexer.Connect(redisEndpoint));
 
 var app = builder.Build();
 
@@ -24,19 +25,21 @@ app.MapGet("/api/jobs", (StoreReader store, string? region, string? q, int? limi
         string.IsNullOrWhiteSpace(q) ? null : q,
         limit ?? 200)));
 
-app.MapGet("/api/stats", async (StoreReader store) =>
+app.MapGet("/api/stats", async (StoreReader store, IConnectionMultiplexer mux) =>
 {
     var (total, open, canada, us) = store.Stats();
 
     long streamLength = 0, consumerEvents = 0, duplicates = 0, errors = 0;
     try
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        using var mux = await ConnectionMultiplexer.ConnectAsync(redisEndpoint);
         var db = mux.GetDatabase();
-        streamLength = await db.StreamLengthAsync(streamName);
+        var lenTask = db.StreamLengthAsync(streamName);
+        var statsTask = db.HashGetAllAsync("jobs:stats");
 
-        foreach (var entry in await db.HashGetAllAsync("jobs:stats"))
+        await Task.WhenAll(lenTask, statsTask).WaitAsync(TimeSpan.FromSeconds(2));
+        streamLength = await lenTask;
+
+        foreach (var entry in await statsTask)
         {
             var value = long.TryParse(entry.Value.ToString(), out var parsed) ? parsed : 0;
             switch (entry.Name.ToString())
@@ -49,7 +52,7 @@ app.MapGet("/api/stats", async (StoreReader store) =>
     }
     catch (Exception)
     {
-        // Redis down: still serve store stats.
+        // Redis down or timed out: still serve store stats.
     }
 
     return Results.Ok(new

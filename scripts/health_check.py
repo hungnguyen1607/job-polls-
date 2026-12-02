@@ -108,6 +108,8 @@ def group_sources() -> dict[str, tuple[list[str], int]]:
 
 
 def tail_lines(path: Path, max_bytes: int = 3_000_000) -> list[str]:
+    if not path.exists():
+        return []
     with path.open("rb") as fh:
         fh.seek(0, 2)
         fh.seek(max(0, fh.tell() - max_bytes))
@@ -170,8 +172,11 @@ def check(state: dict) -> list[str]:
         out_file = OUT / f"{g}.out"
         for line in reversed(tail_lines(out_file, 20_000)) if out_file.exists() else []:
             if "] started:" in line:
-                started[g] = datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S")
-                break
+                try:
+                    started[g] = datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S")
+                    break
+                except ValueError:
+                    continue
     for g, (sources, interval) in group_sources().items():
         for s in sources:
             allowed = timedelta(minutes=3 * max(interval, MIN_GAP.get(s, 0)) + 10)
@@ -194,13 +199,14 @@ def check(state: dict) -> list[str]:
     if state.get("coverage_alert"):
         problems.append(state["coverage_alert"])
 
-    # 4. The CSV.
+    # 4. The CSVs.
     if not CSV_PATH.exists():
         problems.append(f"{CSV_PATH.name} hasn't been written yet")
-        return problems
-    age = (time.time() - CSV_PATH.stat().st_mtime) / 60
-    if age > CSV_STALE_MIN:
-        problems.append(f"canada_internships.csv not updated for {age:.0f} min")
+    else:
+        age = (time.time() - CSV_PATH.stat().st_mtime) / 60
+        if age > CSV_STALE_MIN:
+            problems.append(f"canada_internships.csv not updated for {age:.0f} min")
+
     if not WINTER_CSV.exists():
         problems.append("winter_2027_companies.csv hasn't been written yet")
     else:
@@ -215,10 +221,11 @@ def notify_new_internships(state: dict) -> int:
         return 0
     with CSV_PATH.open(newline="", encoding="utf-8") as fh:
         rows = [r for r in csv.DictReader(fh) if is_canadian(r.get("location") or "")]
-    seen = set(state.get("notified", []))
+    seen_list: list[str] = list(state.get("notified", []))
+    seen = set(seen_list)
     if not state.get("notified_baseline"):
         # First run: everything already in the file counts as seen, so no flood of old postings.
-        state["notified"] = sorted({r["link"] for r in rows})
+        state["notified"] = list(dict.fromkeys(r["link"] for r in rows))[-50000:]
         state["notified_baseline"] = True
         return 0
     new = [r for r in rows if r["link"] not in seen]
@@ -230,8 +237,37 @@ def notify_new_internships(state: dict) -> int:
         push(f"{len(new) - 10} more new Canadian internships",
              "\n".join(f"{r['company']}: {r['title']}" for r in new[10:40]), tags="briefcase")
     # Never push the same link twice, even if it drops out of the file and comes back.
-    state["notified"] = sorted(seen | {r["link"] for r in new})[-50000:]
+    # Preserve insertion/time order so oldest entries drop when capped at 50,000.
+    for r in new:
+        link = r["link"]
+        if link not in seen:
+            seen.add(link)
+            seen_list.append(link)
+    state["notified"] = seen_list[-50000:]
     return len(new)
+
+
+DISCOVER_LOG = OUT / "discover_log.csv"
+
+
+def notify_hidden_boards(state: dict) -> int:
+    """Push once per Canadian hidden Workday board the discover pass added."""
+    if not DISCOVER_LOG.exists():
+        return 0
+    with DISCOVER_LOG.open(newline="", encoding="utf-8") as fh:
+        rows = [r for r in csv.DictReader(fh) if r.get("result") == "hidden board added (CA)"]
+    seen = set(state.get("hidden_boards_notified", []))
+    if not state.get("hidden_boards_baseline"):
+        state["hidden_boards_notified"] = [r["slug_or_url"] for r in rows]
+        state["hidden_boards_baseline"] = True
+        return 0
+    new = [r for r in rows if r["slug_or_url"] not in seen]
+    for r in new[:5]:
+        push(f"🕵️  Hidden board: {r['company']}"[:250],
+             f"Workday board not linked from their site\n{r['slug_or_url']}",
+             click=r["slug_or_url"], tags="mag")
+    state["hidden_boards_notified"] = (list(seen) + [r["slug_or_url"] for r in new])[-5000:]
+    return len(new[:5])
 
 
 def main() -> None:
@@ -260,8 +296,9 @@ def main() -> None:
             push("✅ Recovered", info["text"], tags="white_check_mark")
     state["problems"] = still
     sent = notify_new_internships(state)
+    hidden = notify_hidden_boards(state)
     save_state(state)
-    log(f"{len(problems)} problems, {sent} new Canadian internships pushed"
+    log(f"{len(problems)} problems, {sent} new Canadian internships pushed, {hidden} hidden boards pushed"
         + (": " + " | ".join(problems) if problems else ""))
 
 

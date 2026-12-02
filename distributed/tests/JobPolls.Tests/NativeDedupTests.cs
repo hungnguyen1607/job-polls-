@@ -62,6 +62,10 @@ public class NativeDedupTests
     [Theory]
     [InlineData("Toronto, ON", "canada")]
     [InlineData("Montréal, QC", "canada")]
+    [InlineData("Vancouver, BC", "canada")]
+    [InlineData("Waterloo, ON", "canada")]
+    [InlineData("Vancouver, WA", "us")]
+    [InlineData("Waterloo, IA", "us")]
     [InlineData("Seattle, WA", "us")]
     [InlineData("New York, NY", "us")]
     public void DetectsRegion(string location, string expected)

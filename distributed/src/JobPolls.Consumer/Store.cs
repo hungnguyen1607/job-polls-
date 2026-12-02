@@ -66,8 +66,16 @@ public sealed class Store
 
     public void Upsert(StoredPosting p)
     {
+        UpsertBatch([p]);
+    }
+
+    public void UpsertBatch(IReadOnlyList<StoredPosting> postings)
+    {
+        if (postings.Count == 0) return;
         using var conn = Open();
+        using var tx = conn.BeginTransaction();
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
             INSERT INTO postings
                 (key, source, company, title, location, posted_at, url, first_seen, last_seen, open, region, simhash, company_key, dup_of)
@@ -79,21 +87,41 @@ public sealed class Store
                 url=excluded.url, last_seen=excluded.last_seen, open=excluded.open,
                 region=excluded.region
             """;
-        cmd.Parameters.AddWithValue("$key", p.Key);
-        cmd.Parameters.AddWithValue("$source", p.Source);
-        cmd.Parameters.AddWithValue("$company", p.Company);
-        cmd.Parameters.AddWithValue("$title", p.Title);
-        cmd.Parameters.AddWithValue("$location", p.Location);
-        cmd.Parameters.AddWithValue("$posted_at", (object?)p.PostedAt ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$url", p.Url);
-        cmd.Parameters.AddWithValue("$first_seen", p.FirstSeen);
-        cmd.Parameters.AddWithValue("$last_seen", p.LastSeen);
-        cmd.Parameters.AddWithValue("$open", p.Open ? 1 : 0);
-        cmd.Parameters.AddWithValue("$region", p.Region);
-        cmd.Parameters.AddWithValue("$simhash", unchecked((long)p.SimHash));
-        cmd.Parameters.AddWithValue("$company_key", p.CompanyKey);
-        cmd.Parameters.AddWithValue("$dup_of", (object?)p.DupOf ?? DBNull.Value);
-        cmd.ExecuteNonQuery();
+        var pKey = cmd.Parameters.Add("$key", SqliteType.Text);
+        var pSource = cmd.Parameters.Add("$source", SqliteType.Text);
+        var pCompany = cmd.Parameters.Add("$company", SqliteType.Text);
+        var pTitle = cmd.Parameters.Add("$title", SqliteType.Text);
+        var pLocation = cmd.Parameters.Add("$location", SqliteType.Text);
+        var pPostedAt = cmd.Parameters.Add("$posted_at", SqliteType.Text);
+        var pUrl = cmd.Parameters.Add("$url", SqliteType.Text);
+        var pFirstSeen = cmd.Parameters.Add("$first_seen", SqliteType.Text);
+        var pLastSeen = cmd.Parameters.Add("$last_seen", SqliteType.Text);
+        var pOpen = cmd.Parameters.Add("$open", SqliteType.Integer);
+        var pRegion = cmd.Parameters.Add("$region", SqliteType.Text);
+        var pSimhash = cmd.Parameters.Add("$simhash", SqliteType.Integer);
+        var pCompanyKey = cmd.Parameters.Add("$company_key", SqliteType.Text);
+        var pDupOf = cmd.Parameters.Add("$dup_of", SqliteType.Text);
+
+        foreach (var p in postings)
+        {
+            pKey.Value = p.Key;
+            pSource.Value = p.Source;
+            pCompany.Value = p.Company;
+            pTitle.Value = p.Title;
+            pLocation.Value = p.Location;
+            pPostedAt.Value = (object?)p.PostedAt ?? DBNull.Value;
+            pUrl.Value = p.Url;
+            pFirstSeen.Value = p.FirstSeen;
+            pLastSeen.Value = p.LastSeen;
+            pOpen.Value = p.Open ? 1 : 0;
+            pRegion.Value = p.Region;
+            pSimhash.Value = unchecked((long)p.SimHash);
+            pCompanyKey.Value = p.CompanyKey;
+            pDupOf.Value = (object?)p.DupOf ?? DBNull.Value;
+            cmd.ExecuteNonQuery();
+        }
+
+        tx.Commit();
     }
 
     public (long total, long open, long canada, long us) Stats()

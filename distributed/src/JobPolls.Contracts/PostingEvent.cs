@@ -87,9 +87,24 @@ public static class RegionDetector
         ", on", ", qc", ", bc", ", ab", ", mb", ", sk", ", ns", ", nb",
     ];
 
+    private static readonly string[] UsVetoTokens =
+    [
+        ", wa", ", ia", ", ny", ", oh", ", ky", "washington", "iowa",
+        "united states", ", usa", ", us", "usa", "ohio"
+    ];
+
     public static string Classify(string? location)
     {
         var value = (location ?? "").ToLowerInvariant();
+        if (value.Contains("canada", StringComparison.Ordinal))
+            return "canada";
+
+        foreach (var veto in UsVetoTokens)
+        {
+            if (value.Contains(veto, StringComparison.Ordinal))
+                return "us";
+        }
+
         foreach (var token in CanadaTokens)
         {
             if (value.Contains(token, StringComparison.Ordinal))

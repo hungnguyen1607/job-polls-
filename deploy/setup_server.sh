@@ -5,7 +5,7 @@ set -euo pipefail
 cd ~/ats-scrapers
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-uv sync --python 3.14 -q
+uv sync --python 3.14 --extra scrapers -q
 
 [ -f .env.feed ] || { echo "FEED_TOKEN=$(openssl rand -hex 24)" > .env.feed; }
 chmod 600 .env .env.feed 2>/dev/null || true

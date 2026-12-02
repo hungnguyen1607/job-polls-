@@ -7,9 +7,11 @@ Env: FEED_TOKEN (required), FEED_HOST (default 0.0.0.0), FEED_PORT (default 8787
 """
 
 import csv
+import gzip
 import hmac
 import json
 import os
+import threading
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,20 +21,25 @@ FILES = {"us": OUT_DIR / "US_internships.csv", "canada": OUT_DIR / "canada_inter
 FIELDS = ("company", "title", "location", "posted_on", "posted", "found", "found_at", "link")
 TOKEN = os.environ.get("FEED_TOKEN", "")
 
-_cache: dict[str, object] = {"key": None, "body": b""}
+_cache: dict[str, object] = {"key": None, "body": b"", "gzip_body": b""}
+_cache_lock = threading.Lock()
 
 
-def build_feed() -> bytes:
+def build_feed() -> tuple[bytes, bytes]:
+    """Returns (uncompressed_body, gzip_compressed_body)."""
     mtimes = tuple(p.stat().st_mtime for p in FILES.values())
-    if _cache["key"] == mtimes:
-        return _cache["body"]  # type: ignore[return-value]
+    with _cache_lock:
+        if _cache["key"] == mtimes:
+            return _cache["body"], _cache["gzip_body"]  # type: ignore[return-value]
     feed: dict[str, object] = {"updated": datetime.fromtimestamp(max(mtimes), UTC).isoformat(timespec="seconds")}
     for name, path in FILES.items():
         with path.open(newline="", encoding="utf-8") as fh:
             feed[name] = [{k: row.get(k, "") for k in FIELDS} for row in csv.DictReader(fh)]
     body = json.dumps(feed, ensure_ascii=False, separators=(",", ":")).encode()
-    _cache.update(key=mtimes, body=body)
-    return body
+    gzip_body = gzip.compress(body, compresslevel=6)
+    with _cache_lock:
+        _cache.update(key=mtimes, body=body, gzip_body=gzip_body)
+    return body, gzip_body
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -41,18 +48,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, b"ok", "text/plain")
         if self.path.split("?")[0] != "/feed.json":
             return self._send(404, b"not found", "text/plain")
-        given = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or not TOKEN:
+            return self._send(401, b"unauthorized", "text/plain")
+        given = auth.removeprefix("Bearer ").strip()
         if not hmac.compare_digest(given, TOKEN):
             return self._send(401, b"unauthorized", "text/plain")
         try:
-            body = build_feed()
+            body, gzip_body = build_feed()
         except (OSError, csv.Error) as e:  # a poller is mid-write or the files don't exist yet
             return self._send(503, str(e).encode(), "text/plain")
-        self._send(200, body, "application/json")
+        
+        accept_encoding = self.headers.get("Accept-Encoding", "")
+        if "gzip" in accept_encoding:
+            self._send(200, gzip_body, "application/json", content_encoding="gzip")
+        else:
+            self._send(200, body, "application/json")
 
-    def _send(self, status: int, body: bytes, ctype: str) -> None:
+    def _send(self, status: int, body: bytes, ctype: str, content_encoding: str = "") -> None:
         self.send_response(status)
         self.send_header("Content-Type", f"{ctype}; charset=utf-8")
+        if content_encoding:
+            self.send_header("Content-Encoding", content_encoding)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()

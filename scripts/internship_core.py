@@ -237,7 +237,7 @@ _OUTREACH_NAME = {
 }
 _BOARD_SUFFIX = re.compile(
     r"[\s(]+(internships?|campus|students?|university|careers|early careers?|"
-    r"privileged|confidential)[)\s]*$",
+    r"privileged|confidential|private|graduates?|co-?op)[)\s]*$",
     re.I,
 )
 
@@ -4593,6 +4593,35 @@ def _known_boards_cached() -> set[tuple[str, str]]:
 
 DISCOVER_HARVEST = 40  # unknown boards (from list/LinkedIn job links) tested per pass
 
+# --- Hidden Workday boards ---------------------------------------------------------------
+# Companies often run extra Workday boards (campus, early careers, "Privileged", private…) that
+# their careers site never links to. BMO's Summer 2027 software co-ops were only on
+# bmo.wd3.myworkdayjobs.com/Privileged. Every discover pass probes a slice of likely board
+# names for every Workday tenant we poll and adds the ones that exist to workday.csv.
+WD_SITE_PROBES_PER_PASS = 900   # probes per discover pass (every 30 min) → full sweep in ~3-4 days
+WD_SITE_CONCURRENCY = 4         # probes in flight at once
+WD_SITE_GAP = 0.25              # s between starting probes
+WD_SITE_TIMEOUT = 15.0          # s per probe
+WD_SITE_RECHECK_DAYS = 30       # re-probe a name after this long (companies add boards)
+WD_SITE_HOST_FAILS = 3          # consecutive throttles/errors on one host → skip it this pass
+WD_SITE_PASS_THROTTLES = 20     # throttles in one pass → stop the pass
+WD_SITE_SKIP_AFTER_S = 1200     # skip the step if the discover pass has already run this long
+
+WD_SITE_NAMES = [
+    "Campus", "University", "Students", "Student", "Interns", "Intern", "Internships",
+    "Early_Careers", "EarlyCareers", "Early-Careers", "early_talent", "EarlyTalent",
+    "Emerging-Talent", "Graduates", "Graduate", "graduate_careers", "Campus_Careers",
+    "campus_career_site", "University_Careers", "universityrelations", "Coop", "Co-op",
+    "Privileged", "Private", "Confidential", "private_postings", "external_private",
+]
+WD_SITE_TEMPLATES = [
+    "{t}_campus", "{t}campus", "{t}campuscareers", "{t}_campus_careers",
+    "{t}earlycareers", "{t}_early_careers", "{t}_earlytalent", "{t}_intern",
+    "{t}_internships", "{t}_university", "{t}university", "{t}_students", "{t}private",
+]
+WD_SITE_DENY = re.compile(r"internal|employee|contingent|non-?workday", re.I)  # staff-only boards
+_WD_HOST = re.compile(r"^https?://([^./]+)\.(wd\d+)\.myworkdayjobs\.com", re.I)
+
 
 def _known_boards() -> set[tuple[str, str]]:
     """(ats, board id) for every board already in a list; Workday ids are "tenant/site"."""
@@ -4652,6 +4681,233 @@ async def harvest_boards(db: sqlite3.Connection, client: httpx.AsyncClient, time
             _log_discovered([stamp, company, "", "job link", "board added to list", ats, bid])
             added += 1
     return added
+
+
+def _wd_site_core(tenant: str, site: str) -> str:
+    """The part of a site id that isn't the tenant name ("rbcearlytalent1" → "earlytalent1")."""
+    s, t = site.lower(), tenant.lower()
+    return s[len(t):].lstrip("_-") if s.startswith(t) and len(s) > len(t) else s
+
+
+def _wd_site_label(tenant: str, site: str) -> str:
+    """Short label for a hidden board, one that _BOARD_SUFFIX strips again for display."""
+    s = _wd_site_core(tenant, site)
+    for pat, label in (
+        (r"privileged", "Privileged"), (r"confidential", "Confidential"), (r"private", "Private"),
+        (r"campus", "Campus"), (r"universit", "University"), (r"student", "Students"),
+        (r"intern", "Internships"), (r"early|emerging|talent", "Early Careers"),
+        (r"grad", "Graduates"), (r"co-?op", "Co-op"),
+    ):
+        if re.search(pat, s):
+            return label
+    return site
+
+
+def _wd_tenants(path: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    """workday.csv grouped by (tenant, instance): known site ids, a clean display name, one known site."""
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    with path.open(newline="", encoding="utf-8") as fh:
+        for r in csv.DictReader(fh):
+            m = URL_PATTERN.match((r.get("url") or "").strip())
+            if not m:
+                continue
+            key = (m["company"].lower(), m["instance"].lower())
+            t = out.setdefault(key, {"tenant": m["company"].lower(), "instance": m["instance"].lower(),
+                                     "sites": set(), "known_site": m["site"], "name": ""})
+            t["sites"].add(m["site"].lower())
+            raw = (r.get("name") or "").strip()
+            clean = _BOARD_SUFFIX.sub("", raw).strip() or raw
+            if clean and (not t["name"] or len(clean) < len(t["name"])):
+                t["name"] = clean
+    for t in out.values():
+        t["name"] = t["name"] or t["tenant"]
+    return out
+
+
+def _wd_canadian_tenants(db: sqlite3.Connection) -> set[str]:
+    """Workday tenants with at least one Canadian posting in the DB (from any source)."""
+    out: set[str] = set()
+    for url, location, title in db.execute(
+            "SELECT url, location, title FROM postings WHERE url LIKE '%myworkdayjobs.com%'"):
+        m = _WD_HOST.match(url or "")
+        if m and canada_for_outreach(location or "", title or "", url or ""):
+            out.add(m[1].lower())
+    return out
+
+
+def _wd_candidates(tenant: str, known_sites: set[str]) -> list[str]:
+    """Board names to try for one tenant, deduped case-insensitively, minus known and staff-only ones."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for site in [*WD_SITE_NAMES, *(tpl.format(t=tenant) for tpl in WD_SITE_TEMPLATES)]:
+        low = site.lower()
+        if low in seen or low in known_sites or WD_SITE_DENY.search(_wd_site_core(tenant, site)):
+            continue
+        seen.add(low)
+        out.append(site)
+    return out
+
+
+async def _wd_probe(client: httpx.AsyncClient, tenant: str, instance: str,
+                    site: str) -> tuple[str, dict[str, Any] | None]:
+    """("found", json) | ("missing", None) | ("throttled", None) | ("error", None)."""
+    url = f"https://{tenant}.{instance}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs"
+    try:
+        r = await client.post(url, json={"appliedFacets": {}, "limit": 1, "offset": 0, "searchText": ""},
+                              timeout=WD_SITE_TIMEOUT)
+    except (httpx.HTTPError, asyncio.TimeoutError):
+        return "error", None
+    if r.status_code == 404:
+        return "missing", None
+    if r.status_code in (403, 429) or r.status_code >= 500:
+        return "throttled", None
+    if r.status_code != 200:
+        return "error", None
+    try:
+        data = r.json()
+    except ValueError:
+        return "error", None
+    if not isinstance(data, dict) or "total" not in data:
+        return "error", None
+    return "found", data
+
+
+def _wd_signature(data: dict[str, Any]) -> tuple[Any, str]:
+    posts = data.get("jobPostings") or []
+    first = posts[0].get("externalPath", "") if posts and isinstance(posts[0], dict) else ""
+    return data.get("total"), first
+
+
+async def probe_workday_sites(db: sqlite3.Connection, client: httpx.AsyncClient, *,
+                              budget: int | None = None, tenants: list[str] | None = None,
+                              dry_run: bool = False, canada_only: bool = False) -> tuple[int, int]:
+    """Guess hidden board names (Campus, Privileged, {tenant}earlycareers…) for every Workday tenant
+    in workday.csv; add the ones Workday says exist. Returns (probes sent, boards added).
+    Results are remembered in discover_state as wdsite:{tenant}/{site} = "{status}|{iso time}"
+    (found / missing / alias) and re-checked after WD_SITE_RECHECK_DAYS. Throttles are not stored."""
+    budget = WD_SITE_PROBES_PER_PASS if budget is None else budget
+    path = REPO / CONFIGS["workday"]["csv"]
+    if budget <= 0 or not path.exists():
+        return 0, 0
+    groups = _wd_tenants(path)
+    if tenants:
+        want = {t.strip().lower() for t in tenants if t.strip()}
+        groups = {k: v for k, v in groups.items() if k[0] in want}
+    known = _known_boards()
+    ca_tenants = _wd_canadian_tenants(db)
+
+    def canadian(k: tuple[str, str]) -> bool:
+        return k[0] in ca_tenants or _is_ca_software_company(groups[k]["name"])
+
+    order = sorted(groups, key=lambda k: (0 if canadian(k) else 1, k))
+    if canada_only:
+        order = [k for k in order if canadian(k)]
+
+    cutoff = datetime.now(UTC) - timedelta(days=WD_SITE_RECHECK_DAYS)
+    state = dict(db.execute("SELECT k, v FROM discover_state WHERE k LIKE 'wdsite:%'").fetchall())
+
+    def fresh(k: str) -> bool:
+        v = state.get(k) or ""
+        if "|" not in v:
+            return False
+        try:
+            return datetime.fromisoformat(v.split("|", 1)[1]) > cutoff
+        except ValueError:
+            return False
+
+    jobs: list[tuple[tuple[str, str], str]] = []
+    for k in order:
+        t = groups[k]
+        for site in _wd_candidates(t["tenant"], t["sites"]):
+            if ("workday", f"{t['tenant']}/{site}".lower()) in known:
+                continue
+            if fresh(f"wdsite:{t['tenant']}/{site.lower()}"):
+                continue
+            jobs.append((k, site))
+            if len(jobs) >= budget:
+                break
+        if len(jobs) >= budget:
+            break
+    if not jobs:
+        return 0, 0
+
+    sem = asyncio.Semaphore(WD_SITE_CONCURRENCY)
+    host_fails: dict[str, int] = {}
+    known_sig: dict[tuple[str, str], tuple[Any, str] | None] = {}
+    throttles = 0
+    sent = added = 0
+    stop = False
+    pending_state: list[tuple[str, str]] = []
+
+    def remember(tenant: str, site: str, status: str) -> None:
+        pending_state.append((f"wdsite:{tenant}/{site.lower()}",
+                              f"{status}|{datetime.now(UTC).isoformat(timespec='seconds')}"))
+        if len(pending_state) >= 50:
+            flush()
+
+    def flush() -> None:
+        if dry_run or not pending_state:
+            pending_state.clear()
+            return
+        with db:
+            db.executemany("INSERT OR REPLACE INTO discover_state VALUES (?, ?)", pending_state)
+        pending_state.clear()
+
+    async def one(k: tuple[str, str], site: str) -> None:
+        nonlocal throttles, sent, added, stop
+        t = groups[k]
+        host = f"{t['tenant']}.{t['instance']}"
+        async with sem:
+            if stop or host_fails.get(host, 0) >= WD_SITE_HOST_FAILS:
+                return
+            status, data = await _wd_probe(client, t["tenant"], t["instance"], site)
+            sent += 1
+        if status in ("throttled", "error"):
+            host_fails[host] = host_fails.get(host, 0) + 1
+            if status == "throttled":
+                throttles += 1
+                if throttles >= WD_SITE_PASS_THROTTLES:
+                    stop = True
+            return
+        host_fails[host] = 0
+        if status == "missing":
+            remember(t["tenant"], site, "missing")
+            return
+        # Found: skip it if it's just another name for a board we already poll.
+        if k not in known_sig:
+            ks, kd = await _wd_probe(client, t["tenant"], t["instance"], t["known_site"])
+            sent += 1
+            known_sig[k] = _wd_signature(kd) if ks == "found" and kd else None
+        sig = _wd_signature(data or {})
+        if known_sig[k] and sig == known_sig[k] and (sig[0] or 0) > 0:
+            remember(t["tenant"], site, "alias")
+            return
+        name = f"{t['name']} ({_wd_site_label(t['tenant'], site)})"
+        url = f"https://{t['tenant']}.{t['instance']}.myworkdayjobs.com/{site}"
+        remember(t["tenant"], site, "found")
+        if dry_run:
+            log_line(f"{'wd_sites':16} would add {name}: {url} ({sig[0]} jobs)")
+        else:
+            _append_list_row_raw("workday", name, {"slug": f"{t['tenant']}/{site}", "url": url})
+            known.add(("workday", f"{t['tenant']}/{site}".lower()))
+            t["sites"].add(site.lower())
+            _log_discovered([datetime.now(UTC).isoformat(timespec="seconds"), name, "",
+                             "workday site probe",
+                             "hidden board added (CA)" if canadian(k) else "hidden board added",
+                             "workday", url])
+        added += 1
+
+    tasks = []
+    for k, site in jobs:
+        if stop:
+            break
+        tasks.append(asyncio.create_task(one(k, site)))
+        await asyncio.sleep(WD_SITE_GAP)
+    await asyncio.gather(*tasks, return_exceptions=True)
+    flush()
+    if throttles:
+        log_line(f"{'wd_sites':16} {throttles} throttled probes (not stored; retried next pass)")
+    return sent, added
 
 
 def _append_list_row_raw(ats: str, name: str, row: dict[str, str]) -> None:
@@ -4743,6 +4999,8 @@ async def _seed_waterloo_if_due(db: sqlite3.Connection, client: httpx.AsyncClien
 async def run_discover(timeout: float) -> list[dict[str, Any]]:
     import html as _html
 
+    started = time.monotonic()
+    hidden = 0
     db = connect()
     _discover_tables(db)
     _careers_cache(db)
@@ -4878,11 +5136,20 @@ async def run_discover(timeout: float) -> list[dict[str, Any]]:
         repaired, moved = await repair_dead_boards(db, client)
         if repaired:
             log_line(f"{'discover':16} {repaired} dead boards checked, {moved} moved to a board we now poll")
+
+        # 5. Hidden Workday boards: campus / early-careers / "Privileged" boards nobody links to.
+        if time.monotonic() - started < WD_SITE_SKIP_AFTER_S:
+            try:
+                probed, hidden = await probe_workday_sites(db, client)
+                if hidden:
+                    log_line(f"{'discover':16} {hidden} hidden Workday boards added ({probed} probes)")
+            except Exception as exc:  # noqa: BLE001 — discovery must keep running
+                log_line(f"{'discover':16} hidden Workday boards: {exc}")
     db.close()
     log_line(f"{'discover':16} {requests} LinkedIn pages, {board_seen['workopolis']} Workopolis, "
              f"{board_seen['jobbank']} Job Bank and {newgrad_seen} new-grad list software jobs, {seen_new} new companies; "
              f"{placed} added to ATS lists, {careers} careers pages found, {queued} queued for web search; "
-             f"{harvested} boards added from job links")
+             f"{harvested} boards added from job links, {hidden} hidden Workday boards")
     return []
 
 

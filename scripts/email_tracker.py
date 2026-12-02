@@ -3,6 +3,8 @@
 
     python scripts/email_tracker.py            # sync new emails, print the tracker
     python scripts/email_tracker.py --reparse  # re-read stored emails with the current parsers
+    python scripts/email_tracker.py --rescan   # re-open every read_uids email with current filters
+    python scripts/email_tracker.py --skipped  # show recent application-related emails that were skipped
 
 Reads GMAIL_ADDRESS and GMAIL_APP_PASSWORD from .env (a Google app password, not the account
 password). Only new emails are fetched after the first run. State lives in applications/tracker.sqlite;
@@ -38,20 +40,61 @@ QUERY = (
     'OR "has been filled" OR "job opening update" OR "status update")'
 )
 
-# Not job applications even though they say "application".
-IGNORE_FROM = re.compile(r"hackwestern|mlh\.io|devpost|substack|medium\.com|wellfound|joinrunway|"
-                         r"jobalerts\.com|job-alerts|jobs-listings|glassdoor|indeed\.com|ziprecruiter|"
-                         r"redditmail|beehiiv|arjaythedev|quora|youtube|webull|nepasrepondre|e-sin", re.I)
+# Senders that never send application updates. Exact domains (a subdomain also matches);
+# never loose words: "nepasrepondre" silently dropped every Canada Life email.
+BLOCK_DOMAINS = {
+    "substack.com", "medium.com", "wellfound.com", "joinrunway.io", "devpost.com", "mlh.io",
+    "hackwestern.com", "stupideas.com", "glassdoor.com", "glassdoor.ca", "ziprecruiter.com",
+    "redditmail.com", "beehiiv.com", "arjaythedev.com", "quora.com", "youtube.com",
+    "webull.com", "webull.ca", "jobalerts.com", "servicecanada.gc.ca", "clegc-gckey.gc.ca",
+}
+# Local parts that are always alert/listing bots (exact match on the part before @).
+BLOCK_LOCAL = re.compile(r"^(job-?alerts?|jobs-?listings?|jobalert)$", re.I)
+
+
+def _sender_blocked(from_addr: str) -> str:
+    """Reason string if the sender is on the blocklist, else ""."""
+    local, _, domain = (from_addr or "").lower().partition("@")
+    for d in BLOCK_DOMAINS:
+        if domain == d or domain.endswith("." + d):
+            return f"blocked domain {d}"
+    if BLOCK_LOCAL.match(local):
+        return f"blocked sender {local}"
+    return ""
+
+
 # A real application email talks about the user's own application.
 JOB_CONTEXT = re.compile(r"your (application|candidacy|submission|interest|profile)|applying|applied|"
                          r"application (for|to|with)|the (position|role)|thank(s| you) for (your )?interest|"
                          r"recruit|assessment|interview with|candidature|postul|"
                          r"ứng tuyển|gửi hồ sơ|đã nhận hồ sơ|hồ sơ của bạn", re.I)
-IGNORE_SUBJECT = re.compile(r"hackathon|new jobs:|jobs for you|posted a role|recommended jobs|"
-                            r"job alert|newsletter|digest|webinar|"
-                            r"verification code|otp code|one-time code|"
-                            r"careers account|options trading|demande re[cç]ue|"
-                            r"employer brand survey|brand survey", re.I)
+# Subjects that are never job applications even when the body says "your application".
+NON_APP_SUBJECT = re.compile(
+    r"hackathon|newsletter|digest|webinar|"
+    r"verification code|otp code|one-time code|"
+    r"careers account|options trading|demande re[cç]ue|"
+    r"employer brand survey|brand survey", re.I)
+ALERT_SUBJECT = re.compile(
+    r"new jobs:|new jobs posted|jobs for you|posted a role|recommended jobs|job alert", re.I)
+ALERT_BODY = re.compile(
+    r"talent community|your job alert|job alert matched|matched the following jobs|"
+    r"jobs you may (be interested|like)|unsubscribe from (these|job) alerts|"
+    r"you are receiving this (email|message) because you (joined|signed up|subscribed)", re.I)
+# Strong evidence the email is about the user's own application; beats alert-ish wording.
+MY_APPLICATION = re.compile(
+    r"your (recent )?application|thank(s| you) for (applying|your application|submitting)|"
+    r"(we|we've|we have) received your (job )?application|application (has been )?received|"
+    r"your candidacy|not (be )?(proceeding|moving forward) with your|"
+    r"invit(e|ed|ation) (you )?to (an? )?(interview|assessment)|"
+    r"votre candidature|hồ sơ của bạn", re.I)
+
+
+def _is_alert(subject: str, body: str) -> bool:
+    if NON_APP_SUBJECT.search(subject):
+        return True
+    if MY_APPLICATION.search(f"{subject} {body[:1500]}"):
+        return False
+    return bool(ALERT_SUBJECT.search(subject) or ALERT_BODY.search(body[:2000]))
 JUNK_COMPANY = re.compile(
     r"verification code|demande re[cç]ue|^\s*(gmail|unknown|webull|recent|action required)\s*$", re.I)
 XLSX_SKIP_COMPANY = re.compile(
@@ -226,6 +269,8 @@ def connect_db() -> sqlite3.Connection:
     db.execute("CREATE TABLE IF NOT EXISTS overrides (key TEXT PRIMARY KEY, status TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS read_uids (uid INTEGER PRIMARY KEY)")
+    db.execute("""CREATE TABLE IF NOT EXISTS skipped (uid INTEGER PRIMARY KEY, date TEXT, sender TEXT,
+                  subject TEXT, reason TEXT)""")
     return db
 
 
@@ -403,26 +448,45 @@ def _my_email() -> str:
     return _MY_EMAIL
 
 
+LOOKS_RELATED = re.compile(r"applica|candida|interview|assessment|recruit|postul|ứng tuyển", re.I)
+
+
+def _msg_date(msg: email.message.Message) -> str:
+    try:
+        return parsedate_to_datetime(msg["Date"]).astimezone(timezone.utc).isoformat(timespec="seconds")
+    except (TypeError, ValueError):
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _skip(db: sqlite3.Connection, uid: int, msg: email.message.Message,
+          sender: str, subject: str, reason: str, body: str = "") -> bool:
+    """Remember a dropped email if it looked application-related, so drops are never silent."""
+    if LOOKS_RELATED.search(f"{subject} {body[:1500]}"):
+        db.execute("INSERT OR REPLACE INTO skipped VALUES (?,?,?,?,?)",
+                   (uid, _msg_date(msg), sender[:200], subject[:300], reason))
+    return False
+
+
 def _ingest_message(db: sqlite3.Connection, uid: int, msg: email.message.Message) -> bool:
     sender, subject = _hdr(msg, "From"), _hdr(msg, "Subject")
     _, from_addr = parseaddr(sender)
     me = _my_email()
-    if ((me and from_addr.lower() == me)
-            or IGNORE_FROM.search(sender) or IGNORE_SUBJECT.search(subject)):
-        return False
+    if me and from_addr.lower() == me:
+        return False                                   # own mail: not logged
     body = _body_text(msg)
+    if reason := _sender_blocked(from_addr):
+        return _skip(db, uid, msg, sender, subject, reason, body)
+    if _is_alert(subject, body):
+        return _skip(db, uid, msg, sender, subject, "job alert / newsletter", body)
     status = classify(subject, body)
     if not status:
-        return False
+        return _skip(db, uid, msg, sender, subject, "no status matched", body)
     company, role = company_of(sender, subject, body), role_of(subject, body)
     if not company or JUNK_COMPANY.search(company):
-        return False
-    try:
-        when = parsedate_to_datetime(msg["Date"]).astimezone(timezone.utc).isoformat(timespec="seconds")
-    except (TypeError, ValueError):
-        when = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        return _skip(db, uid, msg, sender, subject, f"bad company {company!r}", body)
     db.execute("INSERT OR REPLACE INTO emails VALUES (?,?,?,?,?,?,?,?)",
-               (uid, when, sender, subject, company, role, status, body[:300]))
+               (uid, _msg_date(msg), sender, subject, company, role, status, body[:300]))
+    db.execute("DELETE FROM skipped WHERE uid=?", (uid,))
     return True
 
 
@@ -624,6 +688,27 @@ def reparse(log=print) -> int:
         db.close()
 
 
+def rescan(log=print) -> int:
+    """Re-open every email ever read (read_uids) with the current filters. Brings back emails an
+    older filter dropped; reparse() only re-reads emails already stored."""
+    db = connect_db()
+    uids = [u for (u,) in db.execute("SELECT uid FROM read_uids ORDER BY uid")]
+    imap = _imap()
+    try:
+        n, _, imap = _fetch_uids(imap, db, uids, drop_unmatched=True, log=log)
+        db.execute("INSERT OR REPLACE INTO state VALUES ('last_sync', ?)",
+                   (datetime.now(timezone.utc).isoformat(timespec="seconds"),))
+        db.commit()
+        log(f"email rescan: {n}/{len(uids)} look like application updates")
+        return n
+    finally:
+        try:
+            imap.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
+        db.close()
+
+
 def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (text or "").lower())
 
@@ -815,8 +900,17 @@ def set_status(key: str, status: str | None) -> None:
 
 
 if __name__ == "__main__":
-    if "--reparse" in sys.argv:
+    if "--rescan" in sys.argv:
+        rescan()
+    elif "--reparse" in sys.argv:
         reparse()
+    elif "--skipped" in sys.argv:
+        db = connect_db()
+        for d, s, subj, why in db.execute("SELECT date, sender, subject, reason FROM skipped "
+                                          "ORDER BY date DESC LIMIT 50"):
+            print(f"{(d or '')[:10]}  {why:28} {subj[:70]}  <{s[:40]}>")
+        db.close()
+        sys.exit(0)
     else:
         sync()
     data = tracker_rows()

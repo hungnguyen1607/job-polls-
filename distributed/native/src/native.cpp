@@ -23,6 +23,13 @@ struct Arena {
     size_t used = 0;
     size_t cap = 0;
 
+    Arena() = default;
+    ~Arena() { reset(); }
+    Arena(const Arena &) = delete;
+    Arena &operator=(const Arena &) = delete;
+    Arena(Arena &&) = delete;
+    Arena &operator=(Arena &&) = delete;
+
     void *alloc(size_t n) {
         n = (n + 15) & ~static_cast<size_t>(15);
         if (!cur || used + n > cap) {
@@ -121,6 +128,21 @@ uint64_t simhash_text(const char *text) {
     return out;
 }
 
+uint64_t simhash_single(const char *text) {
+    if (!text) return 0;
+    size_t len = std::strlen(text);
+    char stack_buf[512];
+    if (len + 1 <= sizeof(stack_buf)) {
+        size_t n = normalize_into(text, stack_buf, sizeof(stack_buf));
+        if (n == static_cast<size_t>(-1)) stack_buf[sizeof(stack_buf) - 1] = '\0';
+        return simhash_text(stack_buf);
+    }
+    std::vector<char> heap_buf(len + 1);
+    size_t n = normalize_into(text, heap_buf.data(), heap_buf.size());
+    if (n == static_cast<size_t>(-1)) heap_buf[len] = '\0';
+    return simhash_text(heap_buf.data());
+}
+
 uint64_t simhash_normalized(const char *text) {
     size_t len = text ? std::strlen(text) : 0;
     char *buf = static_cast<char *>(g_arena.alloc(len + 1));
@@ -144,7 +166,7 @@ size_t jp_normalize(const char *in, char *out, size_t out_cap) {
     return normalize_into(in, out, out_cap);
 }
 
-uint64_t jp_simhash64(const char *text) { return simhash_normalized(text); }
+uint64_t jp_simhash64(const char *text) { return simhash_single(text); }
 
 uint32_t jp_hamming64(uint64_t a, uint64_t b) { return hamming(a, b); }
 
