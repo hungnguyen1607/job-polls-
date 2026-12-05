@@ -1,30 +1,47 @@
 # Job Polls
 
-Live tracker of US and Canada software internships. Polls ~49k company career pages across ~60 sources on a loop, de-dupes into SQLite, and serves a feed that refreshes every minute — so a posting shows up when it goes live, not when an aggregator indexes it hours later.
+Finds software internships the moment they're posted. It checks tens of thousands of company career pages every few minutes, keeps the new US and Canada internships in one list, and texts your phone when one appears. It also hunts for career pages that companies don't link publicly.
 
-## How it works
+## Run it
 
-clone → install → run → view → deploy
+```bash
+uv sync --extra scrapers          # Python 3.11+; for simplify.jobs: playwright install chromium-headless-shell
+intern install                    # one time: archive timer, `intern` on PATH, tab completion
+```
 
-1. **clone** — `git clone https://github.com/hungnguyen1607/job-polls-.git && cd job-polls-` — gets the code.
-2. **install** — `uv sync --extra scrapers` — Python 3.11+. For the simplify.jobs browser source: `playwright install chromium-headless-shell`.
-3. **run** — `python scripts/watch_canada.py` — polls Canadian software employers every 3 min (`--once` for a single pass). Others: `watch_fast.py` (3 min), `watch_bigtech.py` (6 min), `watch_big_ats.py` (10 min), `watch_small_ats.py` (30 min).
-4. **view** — `python scripts/view_local.py` → http://localhost:8090 — local UI with search and US/Canada tabs. Hosted feed: `FEED_TOKEN=... python scripts/serve_feed.py` → `GET /feed.json`.
-5. **deploy** — `bash deploy/setup_server.sh` — installs the systemd watchers (`internship-watch@canada`, `@bigtech`, `@big_ats`, `@small_ats`) plus the feed.
+| Command | What it does |
+|---|---|
+| `intern start` | start the 6 watchers, discover sweep, health timer and weekly archive timer |
+| `intern stop` | stop all of them |
+| `intern restart` | restart watchers + sweep (after code or CSV edits) |
+| `intern status` | what is running, memory, next timer runs |
+| `intern logs [watcher]` | follow logs, e.g. `intern logs canada` |
+| `intern probe [company]` | hidden-board probe now, e.g. `intern probe BMO` |
+| `intern archive` | Common Crawl scan for old board names now |
+| `intern pushes` | preview pending phone pushes without sending |
+| `intern boot` / `intern noboot` | start everything at login / undo |
 
-Outputs land in `engineering-ats/` (`US_internships.csv`, `canada_internships.csv`, `.internships.sqlite`). `scripts/health_check.py` runs every 5 min and pushes ntfy alerts when a poller stalls or a new Canadian internship appears.
+Without systemd, run one watcher by hand: `python scripts/watch_canada.py` (`--once` for a single pass). Others: `watch_fast.py` (3 min), `watch_bigtech.py` (6 min), `watch_big_ats.py` (10 min), `watch_small_ats.py` (30 min, also runs discovery).
 
-Beyond live postings, `scripts/watch_outreach.py` + `scripts/build_outreach_tracker.py` build a cold-outreach list of Canadian employers that hire co-ops without a public posting.
+View: `python scripts/view_local.py` → http://localhost:8090 (search, US/Canada tabs). Hosted feed: `FEED_TOKEN=... python scripts/serve_feed.py` → `GET /feed.json`.
 
-## Distributed ingestion (C#/C++)
+Tests: `.venv/bin/python -m pytest tests/ -q`
 
-`distributed/` is a separate ingestion backend that consumes the Python poller's SQLite DB:
+## Hidden boards
 
-- **C# Publisher** tails `engineering-ats/.internships.sqlite` and publishes new postings to **Redis Streams**.
-- **C# Consumers** pull consumer groups, call the native dedup core, and write deduped rows back to SQLite.
-- **C++ core** does allocation-light SimHash near-duplicate detection behind a POD-only C ABI, using a per-batch arena (measured ~1.06M rows/s, 0.06 MB arena for 2,000 rows).
-- **C# API** serves `/api/jobs`, `/api/stats`, `/health`, and an SSE dashboard.
+Some boards exist but aren't linked from a company's careers site (BMO's `Privileged` Workday board). Discovery looks for them:
 
-See [`distributed/README.md`](distributed/README.md) for build/run steps and [`distributed/RESULTS.md`](distributed/RESULTS.md) for the measured numbers.
+- **Avature**: reads each tenant's `robots.txt`, which lists every portal. Re-checked every 7 days.
+- **Oracle HCM**: reads the tenant's own site list. Re-checked every 14 days. Staff, backup and mirror sites are skipped.
+- **Workday**: has no site list, so it guesses names (`Privileged`, `Campus`, ...), trying names learned from other tenants and from Common Crawl first.
+- **Archive**: `intern archive` (weekly via timer) mines Common Crawl for board names seen in the past.
 
-Scrapers come from [ats-scrapers](https://github.com/kalil0321/ats-scrapers) (Kalil Bouzigues); this repo adds the intern filter, concurrent watchers, feed, and UI. MIT licensed.
+Finds go to `ats-companies/*.csv` and `engineering-ats/discover_log.csv`; intern-looking ones push to your phone. Run it by hand with `scripts/probe_hidden_boards.py --help`.
+
+## Outputs
+
+`engineering-ats/` holds `US_internships.csv`, `canada_internships.csv`, `.internships.sqlite` and `discover_log.csv`. `scripts/health_check.py` runs every 5 min and pushes ntfy alerts when a poller stalls or a new Canadian internship or hidden board appears.
+
+`scripts/watch_outreach.py` + `scripts/build_outreach_tracker.py` build a cold-outreach list of Canadian employers that hire co-ops without a public posting.
+
+Scrapers come from [ats-scrapers](https://github.com/kalil0321/ats-scrapers) (Kalil Bouzigues); this repo adds the intern filter, concurrent watchers, feed, UI and hidden-board discovery. MIT licensed.

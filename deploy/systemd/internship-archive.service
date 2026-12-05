@@ -1,0 +1,16 @@
+[Unit]
+Description=Weekly Common Crawl scan for hidden Workday boards
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Slice=internship.slice
+EnvironmentFile=-%h/ats-scrapers/.env.server
+Type=oneshot
+WorkingDirectory=%h/ats-scrapers
+# ~300 tenants x 6 snapshots at 2 s+ each; stops itself at 3 h, the rest next week (Canadian first).
+ExecStart=%h/ats-scrapers/.venv/bin/python scripts/probe_hidden_boards.py --archive --budget 300 --max-minutes 180
+TimeoutStartSec=4h
+StandardOutput=append:%h/ats-scrapers/engineering-ats/archive.out
+StandardError=append:%h/ats-scrapers/engineering-ats/archive.out
+Nice=10

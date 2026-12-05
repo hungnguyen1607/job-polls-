@@ -250,23 +250,38 @@ def notify_new_internships(state: dict) -> int:
 DISCOVER_LOG = OUT / "discover_log.csv"
 
 
+HIDDEN_PUSH_RESULTS = ("hidden board added (CA)", "hidden portal found (CA)", "hidden portal changed (CA)")
+
+
+def _hidden_key(r: dict) -> str:
+    # Boards keep the old key (just the URL) so rows already pushed before this change stay pushed.
+    if r.get("result") == "hidden board added (CA)":
+        return r["slug_or_url"]
+    return f"{r['slug_or_url']}|{r.get('result')}|{r.get('found_at')}"
+
+
 def notify_hidden_boards(state: dict) -> int:
-    """Push once per Canadian hidden Workday board the discover pass added."""
+    """Push once per Canadian hidden board/portal the discover pass found (Workday, Avature, Oracle)."""
     if not DISCOVER_LOG.exists():
         return 0
     with DISCOVER_LOG.open(newline="", encoding="utf-8") as fh:
-        rows = [r for r in csv.DictReader(fh) if r.get("result") == "hidden board added (CA)"]
+        rows = [r for r in csv.DictReader(fh) if r.get("result") in HIDDEN_PUSH_RESULTS]
     seen = set(state.get("hidden_boards_notified", []))
     if not state.get("hidden_boards_baseline"):
-        state["hidden_boards_notified"] = [r["slug_or_url"] for r in rows]
+        state["hidden_boards_notified"] = [_hidden_key(r) for r in rows]
         state["hidden_boards_baseline"] = True
         return 0
-    new = [r for r in rows if r["slug_or_url"] not in seen]
+    new = [r for r in rows if _hidden_key(r) not in seen]
     for r in new[:5]:
-        push(f"🕵️  Hidden board: {r['company']}"[:250],
-             f"Workday board not linked from their site\n{r['slug_or_url']}",
-             click=r["slug_or_url"], tags="mag")
-    state["hidden_boards_notified"] = (list(seen) + [r["slug_or_url"] for r in new])[-5000:]
+        ats = (r.get("ats") or "ATS").title()
+        if "changed" in r["result"]:
+            title, body = f"🔁 Hidden page changed: {r['company']}", f"{ats} page not linked from their site changed"
+        elif "portal" in r["result"]:
+            title, body = f"🕵️  Hidden page: {r['company']}", f"{ats} intern/student page not linked from their site"
+        else:
+            title, body = f"🕵️  Hidden board: {r['company']}", f"{ats} board not linked from their site"
+        push(title[:250], f"{body}\n{r['slug_or_url']}", click=r["slug_or_url"], tags="mag")
+    state["hidden_boards_notified"] = (list(seen) + [_hidden_key(r) for r in new])[-5000:]
     return len(new[:5])
 
 

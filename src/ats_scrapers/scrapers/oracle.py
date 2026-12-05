@@ -42,6 +42,19 @@ if TYPE_CHECKING:
 PAGE_LIMIT = 200
 SITE_RE = re.compile(r"site_number=([^&]+)")
 SITE_PATH_RE = re.compile(r"/sites/([^/?#]+)")
+# What the REST API accepts as siteNumber. CandidateExperience URLs may instead *name* a site
+# (/sites/Ford-Model-e); given a name the API silently answers with the tenant's default site.
+# The page itself carries the real number (…siteNumber=CX_5001…).
+_SITE_NUMBER_OK = re.compile(r"(?i)cx(?:_\d+)?")
+_SITE_NUMBER_IN_PAGE = re.compile(r"siteNumber=(CX(?:_\d+)?)\b", re.I)
+_RESOLVED_SITES: dict[tuple[str, str], str] = {}  # (base, site name) → number, per process
+
+
+def _site_number_from_page(page: str) -> str | None:
+    """Most frequent siteNumber=CX_… in a CandidateExperience page, or None."""
+    from collections import Counter
+    found = Counter(_SITE_NUMBER_IN_PAGE.findall(page or ""))
+    return found.most_common(1)[0][0] if found else None
 DEFAULT_SITE = "CX_1"
 DETAIL_CONCURRENCY = 8
 
@@ -149,6 +162,21 @@ class OracleScraper(BaseScraper):
 
         return self._run_sync(run())
 
+    async def _resolve_site(self, fetch: Fetcher, base: str, site: str) -> str:
+        """Turn a site name from the URL (/sites/Ford-Model-e) into its number (CX_5001).
+        Unresolvable names are returned unchanged (old behaviour)."""
+        if _SITE_NUMBER_OK.fullmatch(site):
+            return site
+        key = (base.lower(), site)
+        if key not in _RESOLVED_SITES:
+            try:
+                page = await fetch.get_text(f"{base}/hcmUI/CandidateExperience/en/sites/{site}",
+                                            headers={"Accept": "text/html"})
+            except ScraperError:
+                page = ""
+            _RESOLVED_SITES[key] = _site_number_from_page(page) or site
+        return _RESOLVED_SITES[key]
+
     async def afetch(self) -> list[Job]:
         base, site = _normalize_oracle_target(self.company_slug)
         if not base.startswith(("http://", "https://")):
@@ -160,6 +188,7 @@ class OracleScraper(BaseScraper):
         all_jobs: list[Job] = []
         seen: set[str] = set()
         async with self.make_fetcher() as fetch:
+            site = await self._resolve_site(fetch, base, site)
             # First call also tells us TotalJobsCount.
             first = await self._fetch_page(fetch, api, site, offset=0)
             items, total = _unwrap(first)

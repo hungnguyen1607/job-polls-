@@ -41,7 +41,7 @@ import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -4613,11 +4613,19 @@ WD_SITE_NAMES = [
     "Emerging-Talent", "Graduates", "Graduate", "graduate_careers", "Campus_Careers",
     "campus_career_site", "University_Careers", "universityrelations", "Coop", "Co-op",
     "Privileged", "Private", "Confidential", "private_postings", "external_private",
+    # seen on other tenants in workday.csv (2026-12)
+    "PrivateJobPostings", "Student_Opportunities", "CollegeInternships", "US_EARLY_TALENT_SITE",
+    "University_Talent", "Grad_Careers", "ExternalCareerSite_Private", "Apprentice_Careers",
+    "Campus_Recruiting", "Students_and_Graduates", "Recent_Graduates", "early_careers",
 ]
 WD_SITE_TEMPLATES = [
     "{t}_campus", "{t}campus", "{t}campuscareers", "{t}_campus_careers",
     "{t}earlycareers", "{t}_early_careers", "{t}_earlytalent", "{t}_intern",
     "{t}_internships", "{t}_university", "{t}university", "{t}_students", "{t}private",
+    # seen on other tenants in workday.csv (2026-12); French ones for Québec tenants
+    "{t}CareersPrivateLink", "{t}Confidential", "{t}Early_Careers", "{t}campus_careers",
+    "{t}student_careers", "{t}Apprenticeships", "{t}Students", "{t}recrutement-universitaire",
+    "{t}stages",
 ]
 WD_SITE_DENY = re.compile(r"internal|employee|contingent|non-?workday", re.I)  # staff-only boards
 _WD_HOST = re.compile(r"^https?://([^./]+)\.(wd\d+)\.myworkdayjobs\.com", re.I)
@@ -4689,6 +4697,38 @@ def _wd_site_core(tenant: str, site: str) -> str:
     return s[len(t):].lstrip("_-") if s.startswith(t) and len(s) > len(t) else s
 
 
+_WD_LEARN = re.compile(r"campus|univ|student|intern(?!a)|early|emerg|grad|co-?op|privil|private|"  # (?!a): not internal/international
+                       r"confid|apprent|recrut|stage", re.I)
+WD_LEARN_MIN_TENANTS = 2  # a board name must be used by this many tenants before we guess it everywhere
+
+
+def _wd_learned_names(path: Path) -> tuple[list[str], list[str]]:
+    """Intern/campus/private board names other tenants in workday.csv already use, most common first.
+    Returns (plain names, "{t}…" templates). Names used by fewer than WD_LEARN_MIN_TENANTS tenants
+    are dropped so one company's odd board ("TAMIU_Student_Employment") isn't guessed everywhere."""
+    from collections import Counter
+    names: Counter[str] = Counter()
+    tpls: Counter[str] = Counter()
+    if not path.exists():
+        return [], []
+    with path.open(newline="", encoding="utf-8") as fh:
+        for r in csv.DictReader(fh):
+            m = URL_PATTERN.match((r.get("url") or "").strip())
+            if not m:
+                continue
+            tenant, site = m["company"].lower(), m["site"]
+            core = _wd_site_core(tenant, site)  # lower-case
+            if not _WD_LEARN.search(core) or WD_SITE_DENY.search(core):
+                continue
+            if core != site.lower():  # site was "{tenant}{sep}{core}"
+                sep = site[len(tenant):len(site) - len(core)]
+                tpls["{t}" + sep + core] += 1
+            else:
+                names[site] += 1
+    return ([n for n, c in names.most_common() if c >= WD_LEARN_MIN_TENANTS],
+            [t for t, c in tpls.most_common() if c >= WD_LEARN_MIN_TENANTS])
+
+
 def _wd_site_label(tenant: str, site: str) -> str:
     """Short label for a hidden board, one that _BOARD_SUFFIX strips again for display."""
     s = _wd_site_core(tenant, site)
@@ -4700,7 +4740,7 @@ def _wd_site_label(tenant: str, site: str) -> str:
     ):
         if re.search(pat, s):
             return label
-    return site
+    return "Careers"  # a word _BOARD_SUFFIX strips, so odd archive names still display as "Acme (Careers)"
 
 
 def _wd_tenants(path: Path) -> dict[tuple[str, str], dict[str, Any]]:
@@ -4735,11 +4775,14 @@ def _wd_canadian_tenants(db: sqlite3.Connection) -> set[str]:
     return out
 
 
-def _wd_candidates(tenant: str, known_sites: set[str]) -> list[str]:
+def _wd_candidates(tenant: str, known_sites: set[str],
+                   learned: tuple[list[str], list[str]] | None = None) -> list[str]:
     """Board names to try for one tenant, deduped case-insensitively, minus known and staff-only ones."""
+    names, tpls = learned or ([], [])
     seen: set[str] = set()
     out: list[str] = []
-    for site in [*WD_SITE_NAMES, *(tpl.format(t=tenant) for tpl in WD_SITE_TEMPLATES)]:
+    for site in [*WD_SITE_NAMES, *(tpl.format(t=tenant) for tpl in WD_SITE_TEMPLATES),
+                 *names, *(tpl.format(t=tenant) for tpl in tpls)]:
         low = site.lower()
         if low in seen or low in known_sites or WD_SITE_DENY.search(_wd_site_core(tenant, site)):
             continue
@@ -4780,7 +4823,8 @@ def _wd_signature(data: dict[str, Any]) -> tuple[Any, str]:
 
 async def probe_workday_sites(db: sqlite3.Connection, client: httpx.AsyncClient, *,
                               budget: int | None = None, tenants: list[str] | None = None,
-                              dry_run: bool = False, canada_only: bool = False) -> tuple[int, int]:
+                              dry_run: bool = False, canada_only: bool = False,
+                              force: bool = False) -> tuple[int, int]:
     """Guess hidden board names (Campus, Privileged, {tenant}earlycareers…) for every Workday tenant
     in workday.csv; add the ones Workday says exist. Returns (probes sent, boards added).
     Results are remembered in discover_state as wdsite:{tenant}/{site} = "{status}|{iso time}"
@@ -4795,6 +4839,7 @@ async def probe_workday_sites(db: sqlite3.Connection, client: httpx.AsyncClient,
         groups = {k: v for k, v in groups.items() if k[0] in want}
     known = _known_boards()
     ca_tenants = _wd_canadian_tenants(db)
+    learned = _wd_learned_names(path)
 
     def canadian(k: tuple[str, str]) -> bool:
         return k[0] in ca_tenants or _is_ca_software_company(groups[k]["name"])
@@ -4815,19 +4860,37 @@ async def probe_workday_sites(db: sqlite3.Connection, client: httpx.AsyncClient,
         except ValueError:
             return False
 
+    archived = _cc_archived_sites(db)
     jobs: list[tuple[tuple[str, str], str]] = []
-    for k in order:
+    queued: set[tuple[tuple[str, str], str]] = set()
+
+    def wanted(k: tuple[str, str], site: str) -> bool:
         t = groups[k]
-        for site in _wd_candidates(t["tenant"], t["sites"]):
-            if ("workday", f"{t['tenant']}/{site}".lower()) in known:
-                continue
-            if fresh(f"wdsite:{t['tenant']}/{site.lower()}"):
-                continue
-            jobs.append((k, site))
-            if len(jobs) >= budget:
-                break
+        low = site.lower()
+        if (k, low) in queued or low in t["sites"]:
+            return False
+        if ("workday", f"{t['tenant']}/{site}".lower()) in known:
+            return False
+        if not force and fresh(f"wdsite:{t['tenant']}/{low}"):
+            return False
+        return True
+
+    # Names seen in the web archive go first: those boards existed once; most guesses never did.
+    for k in order:
+        for site in archived.get(groups[k]["tenant"], []):
+            if len(jobs) < budget and wanted(k, site):
+                jobs.append((k, site))
+                queued.add((k, site.lower()))
+    for k in order:
         if len(jobs) >= budget:
             break
+        t = groups[k]
+        for site in _wd_candidates(t["tenant"], t["sites"], learned):
+            if len(jobs) >= budget:
+                break
+            if wanted(k, site):
+                jobs.append((k, site))
+                queued.add((k, site.lower()))
     if not jobs:
         return 0, 0
 
@@ -4908,6 +4971,734 @@ async def probe_workday_sites(db: sqlite3.Connection, client: httpx.AsyncClient,
     if throttles:
         log_line(f"{'wd_sites':16} {throttles} throttled probes (not stored; retried next pass)")
     return sent, added
+
+
+# --- Hidden Avature portals and Oracle sites ---------------------------------------------
+# Unlike Workday, these ATSes list their own boards: Avature puts every portal in robots.txt
+# (Bloomberg: /AIResearchInternship, a PhD intern form linked from nowhere), Oracle answers
+# /recruitingCESites with every career site (Allegheny College: CX_2 "…_Student").
+import hashlib  # noqa: E402
+
+from ats_scrapers.scrapers.avature import _BROWSER_HEADERS as _AV_HEADERS  # noqa: E402
+from ats_scrapers.scrapers.avature import _LOCALE_PREFIXES as _AV_LOCALES  # noqa: E402
+from ats_scrapers.scrapers.avature import _is_detail_href as _av_is_detail  # noqa: E402
+from ats_scrapers.scrapers.oracle import _normalize_oracle_target  # noqa: E402
+from ats_scrapers.scrapers.oracle import _unwrap as _or_unwrap  # noqa: E402
+from ats_scrapers.scrapers.oracle import _SITE_NUMBER_OK as _OR_SITE_NUMBER_OK  # noqa: E402
+from ats_scrapers.scrapers.oracle import _site_number_from_page as _or_site_number_from_page  # noqa: E402
+
+HB_CONCURRENCY = 4      # tenants probed at once
+HB_GAP = 0.25           # s between requests to the same tenant
+HB_TIMEOUT = 15.0       # s per request
+HB_SEEN_VIA = "hidden board probe"
+_OR_HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+_AV_LOCALES_LOWER = {x.lower() for x in _AV_LOCALES}
+
+# Text that makes a hidden page worth a phone push. Deliberately no "university"/"graduation":
+# every application form asks for those.
+HB_INTERN_TEXT = re.compile(r"internship|\binterns?\b|co-?op\b|\bstudents?\b|\bcampus\b|\bgraduates?\b|"
+                            r"early[- ]careers?|emerging talent|apprentic|stagiaire", re.I)
+# Labels must be words _BOARD_SUFFIX / view_local._canon_company strip again ("Careers" = fallback).
+_HB_LABELS = (
+    (r"privileged", "Privileged"), (r"confidential", "Confidential"), (r"private", "Private"),
+    (r"campus", "Campus"), (r"universit", "University"), (r"student", "Students"),
+    (r"internship|\binterns?\b|co-?op", "Internships"), (r"early|emerging", "Early Careers"),
+    (r"graduate|\bgrads?\b", "Graduates"),
+)
+
+
+def _hb_label(*texts: str) -> str:
+    s = " ".join(t for t in texts if t).lower()
+    for pat, label in _HB_LABELS:
+        if re.search(pat, s):
+            return label
+    return "Careers"
+
+
+def _hb_state(db: sqlite3.Connection, prefix: str) -> dict[str, str]:
+    return dict(db.execute("SELECT k, v FROM discover_state WHERE k LIKE ?", (prefix + "%",)).fetchall())
+
+
+def _hb_fresh(v: str | None, days: int) -> bool:
+    """State values are "status|iso time[|extra]"; fresh = checked within `days`."""
+    parts = (v or "").split("|")
+    if len(parts) < 2:
+        return False
+    try:
+        return datetime.fromisoformat(parts[1]) > datetime.now(UTC) - timedelta(days=days)
+    except ValueError:
+        return False
+
+
+def _hb_put(db: sqlite3.Connection, rows: list[tuple[str, str]], dry_run: bool) -> None:
+    if dry_run or not rows:
+        return
+    with db:
+        db.executemany("INSERT OR REPLACE INTO discover_state VALUES (?, ?)", rows)
+
+
+def _hb_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _hb_throttled(r: httpx.Response) -> bool:
+    return r.status_code in (403, 406, 429) or r.status_code >= 500
+
+
+async def _hb_get(client: httpx.AsyncClient, url: str, *, headers: dict[str, str] | None = None,
+                  params: dict[str, str] | None = None,
+                  timeout: float | None = None) -> httpx.Response | None:
+    try:
+        return await client.get(url, headers=headers or _AV_HEADERS, params=params,
+                                timeout=timeout or HB_TIMEOUT, follow_redirects=True)
+    except (httpx.HTTPError, asyncio.TimeoutError):
+        return None
+
+
+def _canadian_hosts(db: sqlite3.Connection, needle: str) -> set[str]:
+    """Hosts (lower-case) of URLs containing `needle` that have at least one Canadian posting."""
+    out: set[str] = set()
+    for url, location, title in db.execute(
+            "SELECT url, location, title FROM postings WHERE url LIKE ?", (f"%{needle}%",)):
+        host = (urlparse(url or "").hostname or "").lower()
+        if host and canada_for_outreach(location or "", title or "", url or ""):
+            out.add(host)
+    return out
+
+
+def _clean_board_name(raw: str, current: str) -> str:
+    """Shortest suffix-stripped company name seen for a tenant ("Bloomberg Careers" → "Bloomberg")."""
+    raw = (raw or "").strip()
+    clean = _BOARD_SUFFIX.sub("", raw).strip() or raw
+    if clean and (not current or len(clean) < len(current)):
+        return clean
+    return current
+
+
+def _split_camel(s: str) -> str:
+    """'StudentCareers' / 'early_talent' → 'Student Careers' / 'early talent' so \\b patterns can match."""
+    return re.sub(r"(?<=[a-z])(?=[A-Z])|[_-]+", " ", s or "")
+
+
+def _visible_text(page: str) -> tuple[str, str]:
+    """(visible text, title) of an HTML page. Title falls back to the first <h1>."""
+    import html as _h
+    title = ""
+    for pat in (r"(?is)<title[^>]*>(.*?)</title>", r"(?is)<h1[^>]*>(.*?)</h1>"):
+        m = re.search(pat, page)
+        if m:
+            title = re.sub(r"\s+", " ", _h.unescape(re.sub(r"(?s)<[^>]+>", " ", m[1]))).strip()
+            if title:
+                break
+    t = re.sub(r"(?is)<(script|style|noscript)\b.*?</\1>", " ", page)
+    t = re.sub(r"(?s)<[^>]+>", " ", t)
+    return re.sub(r"\s+", " ", _h.unescape(t)).strip(), title
+
+AV_TENANTS_PER_PASS = 60     # tenants per discover pass (~140 in avature.csv → full sweep in 3 passes)
+AV_RECHECK_DAYS = 7          # portals open and close every recruiting season
+AV_PORTAL_DENY = re.compile(
+    r"internal|hiringmanager|hiringaction|onboarding|docusign|esignature|calendar|timeslot|"
+    r"attendance|prerecorded|interview|teams|^agency$|^referrals$|employee|test|lorem|example|"
+    r"thankyou|jsonreport|^qoh$|^app$|offer|background|^events?$|signup|login", re.I)
+AV_PORTAL_GUESS = ["university", "campus", "students", "earlycareers", "internships", "interns",
+                   "graduates", "studentcareers", "campuscareers", "emergingtalent"]
+_AV_ROBOTS_ALLOW = re.compile(r"^\s*Allow:\s*/([A-Za-z0-9_-]+)/?\s*$", re.M | re.I)
+_AV_ROBOTS_SITEMAP = re.compile(r"^\s*Sitemap:\s*https?://[^/\s]+/([A-Za-z0-9_-]+)/sitemap", re.M | re.I)
+
+
+def _av_tenants(path: Path) -> dict[str, dict[str, Any]]:
+    """avature.csv grouped by host: known portals (lower-case), locale prefix, main portal, clean name."""
+    out: dict[str, dict[str, Any]] = {}
+    with path.open(newline="", encoding="utf-8") as fh:
+        for r in csv.DictReader(fh):
+            url = (r.get("url") or "").strip()
+            slug = (r.get("slug") or "").strip()
+            if url.startswith("http"):
+                src = url
+            elif slug.startswith("http"):
+                src = slug
+            elif slug:
+                src = f"https://{slug}.avature.net"
+            else:
+                continue
+            p = urlparse(src)
+            host = (p.hostname or "").lower()
+            if not host:
+                continue
+            segs = [s for s in p.path.split("/") if s]
+            locale = segs.pop(0) if segs and segs[0] in _AV_LOCALES else ""
+            portal = segs[0].lower() if segs else "careers"
+            g = out.setdefault(host, {"host": host, "portals": set(), "locale": locale,
+                                      "main": "", "name": ""})
+            g["portals"].add(portal)
+            if portal == "careers" or not g["main"]:
+                g["main"] = portal
+                g["locale"] = locale or g["locale"]
+            g["name"] = _clean_board_name(r.get("name") or "", g["name"])
+    for g in out.values():
+        g["name"] = g["name"] or g["host"].split(".")[0]
+    return out
+
+
+def _av_job_ids(page: str) -> set[str]:
+    ids: set[str] = set()
+    for href in re.findall(r'href="([^"]+)"', page):
+        if _av_is_detail(href):
+            q = parse_qs(urlparse(href).query).get("pipelineId")
+            tail = q[0] if q else href.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+            if tail:
+                ids.add(tail)
+    return ids
+
+
+def _av_offsite_or_login(r: httpx.Response, host: str) -> bool:
+    final = urlparse(str(r.url))
+    return (final.hostname or "").lower() != host or "/login" in final.path.lower()
+
+
+async def _av_classify(client: httpx.AsyncClient, host: str,
+                       portal: str) -> tuple[str, dict[str, Any], int]:
+    """(status, info, requests sent). status: board | portal | other | login | missing | throttled | error.
+    board  = has a SearchJobs job list (info: ids, title, path like "/en_US/campus")
+    portal = a page with no job list whose text mentions interns/students (info: url, title, fp)"""
+    base = f"https://{host}"
+    sent = 1
+    r = await _hb_get(client, f"{base}/{portal}/SearchJobs/")
+    if r is None:
+        return "error", {}, sent
+    if _hb_throttled(r):
+        return "throttled", {}, sent
+    if _av_offsite_or_login(r, host):
+        return "login", {}, sent
+    if r.status_code == 200:
+        ids = _av_job_ids(r.text)
+        _, title = _visible_text(r.text)
+        if ids or HB_INTERN_TEXT.search(f"{_split_camel(portal)} {title}"):
+            path = re.sub(r"/searchjobs$", "", urlparse(str(r.url)).path.rstrip("/"), flags=re.I)
+            return "board", {"ids": ids, "title": title, "path": path or f"/{portal}"}, sent
+    sent += 1
+    r = await _hb_get(client, f"{base}/{portal}")
+    if r is None:
+        return "error", {}, sent
+    if _hb_throttled(r):
+        return "throttled", {}, sent
+    if _av_offsite_or_login(r, host):
+        return "login", {}, sent
+    if r.status_code == 404:
+        return "missing", {}, sent
+    if r.status_code != 200:
+        return "error", {}, sent
+    text, title = _visible_text(r.text)
+    # Only the portal's own name/title counts. Page bodies (event pages, generic forms) say
+    # "students"/"graduates" in eligibility notes: 111 of the first run's 133 finds were that.
+    if not HB_INTERN_TEXT.search(f"{_split_camel(portal)} {title}"):
+        return "other", {"title": title}, sent
+    fp = hashlib.sha1(re.sub(r"\d+", "", text).encode("utf-8")).hexdigest()[:12]
+    return "portal", {"url": str(r.url), "title": title, "fp": fp}, sent
+
+
+async def _av_main_ids(client: httpx.AsyncClient, g: dict[str, Any]) -> set[str]:
+    prefix = f"/{g['locale']}" if g["locale"] else ""
+    r = await _hb_get(client, f"https://{g['host']}{prefix}/{g['main']}/SearchJobs/")
+    return _av_job_ids(r.text) if r is not None and r.status_code == 200 else set()
+
+
+async def probe_avature_portals(db: sqlite3.Connection, client: httpx.AsyncClient, *,
+                                budget: int | None = None, tenants: list[str] | None = None,
+                                dry_run: bool = False, canada_only: bool = False,
+                                force: bool = False, verbose: bool = False) -> tuple[int, int]:
+    """Read every Avature tenant's robots.txt for its portal list (guess names when it has none),
+    and record the portals we don't poll yet:
+      - a portal with a job list → appended to avature.csv ("hidden board added")
+      - a form/landing page about interns/students → logged + pushed ("hidden portal found"),
+        and pushed again if its text changes ("hidden portal changed")
+    `budget` = tenants this call. State: avrobots:{host} and avportal:{host}/{portal} =
+    "{status}|{iso}|{fingerprint}". Returns (requests sent, boards added + portals found/changed)."""
+    budget = AV_TENANTS_PER_PASS if budget is None else budget
+    path = REPO / CONFIGS["avature"]["csv"]
+    if budget <= 0 or not path.exists():
+        return 0, 0
+    groups = _av_tenants(path)
+    if tenants:
+        want = {t.strip().lower() for t in tenants if t.strip()}
+        groups = {h: g for h, g in groups.items() if h in want or h.split(".")[0] in want}
+    ca_hosts = _canadian_hosts(db, "avature")
+
+    def canadian(h: str) -> bool:
+        return h in ca_hosts or _is_ca_software_company(groups[h]["name"])
+
+    order = sorted(groups, key=lambda h: (0 if canadian(h) else 1, h))
+    if canada_only:
+        order = [h for h in order if canadian(h)]
+    state = {**_hb_state(db, "avrobots:"), **_hb_state(db, "avportal:")}
+    if not force:
+        order = [h for h in order if not _hb_fresh(state.get(f"avrobots:{h}"), AV_RECHECK_DAYS)]
+    order = order[:budget]
+    if not order:
+        return 0, 0
+
+    sem = asyncio.Semaphore(HB_CONCURRENCY)
+    counts = {"sent": 0, "found": 0}
+    pending: list[tuple[str, str]] = []
+
+    async def one(host: str) -> None:
+        g = groups[host]
+        ca = canadian(host)
+        async with sem:
+            r = await _hb_get(client, f"https://{host}/robots.txt")
+            counts["sent"] += 1
+            if r is None or _hb_throttled(r):
+                log_line(f"{'hidden':16} {host}: robots.txt blocked/unreachable, retry next pass")
+                return
+            portals: list[str] = []
+            if r.status_code == 200:
+                seen: set[str] = set()
+                for p in [*_AV_ROBOTS_ALLOW.findall(r.text), *_AV_ROBOTS_SITEMAP.findall(r.text)]:
+                    if p.lower() not in seen:
+                        seen.add(p.lower())
+                        portals.append(p)
+            source = "robots" if portals else "guess"
+            portals = portals or list(AV_PORTAL_GUESS)
+            main_ids: set[str] | None = None
+            for portal in portals:
+                low = portal.lower()
+                if low in g["portals"] or low in _AV_LOCALES_LOWER or AV_PORTAL_DENY.search(portal):
+                    continue
+                key = f"avportal:{host}/{low}"
+                prev = state.get(key, "")
+                if not force and _hb_fresh(prev, AV_RECHECK_DAYS):
+                    continue
+                await asyncio.sleep(HB_GAP)
+                status, info, sent = await _av_classify(client, host, portal)
+                counts["sent"] += sent
+                if status == "throttled":
+                    log_line(f"{'hidden':16} {host}: throttled at /{portal}, retry next pass")
+                    return  # avrobots:{host} not stored → whole tenant retried next pass
+                if status == "board":
+                    if main_ids is None:
+                        main_ids = await _av_main_ids(client, g)
+                        counts["sent"] += 1
+                    ids = info["ids"]
+                    if ids and main_ids and len(ids & main_ids) >= 0.8 * len(ids):
+                        status = "alias"
+                if verbose:
+                    log_line(f"{'hidden':16} {host}/{portal}: {status} {info.get('title', '')}".rstrip())
+                now = _hb_now()
+                if status == "board":
+                    label = _hb_label(portal, info["title"])
+                    name = f"{g['name']} ({label})"
+                    slug = f"https://{host}{info['path']}"
+                    url = f"{slug}/SearchJobs"
+                    result = "hidden board added (CA)" if ca else "hidden board added"
+                    if dry_run:
+                        log_line(f"{'hidden':16} would add {name}: {url} ({len(info['ids'])} jobs)")
+                    else:
+                        _append_list_row_raw("avature", name, {"slug": slug, "url": url})
+                        g["portals"].add(low)
+                        _log_discovered([now, name, "", HB_SEEN_VIA, result, "avature", url])
+                    counts["found"] += 1
+                elif status == "portal":
+                    prev_parts = prev.split("|")
+                    prev_status = prev_parts[0] if prev_parts else ""
+                    prev_fp = prev_parts[2] if len(prev_parts) > 2 else ""
+                    if not (prev_status == "portal" and prev_fp == info["fp"]):
+                        kind = "changed" if prev_status == "portal" else "found"
+                        result = f"hidden portal {kind}" + (" (CA)" if ca else "")
+                        name = f"{g['name']} ({_hb_label(portal, info['title'])})"
+                        log_line(f"{'hidden':16} {'would log' if dry_run else 'portal'} {kind}: "
+                                 f"{name}: {info['url']} — {info['title']}")
+                        if not dry_run:
+                            _log_discovered([now, name, "", HB_SEEN_VIA, result, "avature", info["url"]])
+                        counts["found"] += 1
+                if status != "error":
+                    pending.append((key, f"{status}|{now}|{info.get('fp', '')}"))
+            pending.append((f"avrobots:{host}", f"{source}|{_hb_now()}"))
+
+    results = await asyncio.gather(*(one(h) for h in order), return_exceptions=True)
+    for host, res in zip(order, results):
+        if isinstance(res, Exception):
+            log_line(f"{'hidden':16} {host}: {type(res).__name__}: {res}")
+    _hb_put(db, pending, dry_run)
+    return counts["sent"], counts["found"]
+
+OR_TENANTS_PER_PASS = 150    # 1,280 tenants → full sweep in ~9 passes
+OR_RECHECK_DAYS = 14
+OR_MAX_ADDS_PER_PASS = 40    # past this, only intern-named sites or Canadian tenants are added this pass
+OR_BOGUS_SITE = "CX_ZZZ_NOSUCHSITE"  # Oracle answers unknown sites with a fallback site's jobs
+OR_SITE_DENY = re.compile(r"internal|employee|staff|agency|referral|test|copy|contingent|backup|"
+                          r"template|sandbox|(?<![a-z])(?:bkp|bak|uat|demo)(?![a-z])", re.I)
+OR_GUESS_SITES = ["CX", *[f"CX_{i}" for i in range(1, 9)], *[f"CX_{i}001" for i in range(1, 9)]]
+
+
+_OR_GENERIC_NAME = re.compile(
+    r"\b(?:global|external|official|main|public)?\s*(?:candidate experience|careers?|jobs?|"
+    r"recruiting|recruitment)\s*(?:site|portal|page|website|opportunities)?\b", re.I)
+
+
+def _or_clean_name(raw: str) -> str:
+    """'Ford Global Career Site' → 'Ford', 'WTW External Careers Site' → 'WTW',
+    'Verisk Careers | Verisk' → 'Verisk', 'Candidate Experience site' → ''."""
+    s = (raw or "").split("|", 1)[0].strip()
+    s = _BOARD_SUFFIX.sub("", s).strip()
+    s = _OR_GENERIC_NAME.sub(" ", s)
+    return re.sub(r"\s+", " ", s).strip(" -–—:,")
+
+
+def _or_company_name(names: list[str], host: str) -> str:
+    """Most common cleaned name among a tenant's rows, ignoring placeholders equal to the host's
+    first label ('Eedu' for eedu.fa.em3…); ties → shortest. Falls back to the label, title-cased."""
+    from collections import Counter
+    label = host.split(".")[0].lower()
+    counts = Counter(n for n in (_or_clean_name(x) for x in names) if n and n.lower() != label)
+    if not counts:
+        return label.title()
+    return min(counts, key=lambda n: (-counts[n], len(n), n))
+
+
+async def _or_resolve_site(client: httpx.AsyncClient, root: str, site: str) -> str | None:
+    """Real site number for a site *name* in one of our URLs, read from its careers page."""
+    r = await _hb_get(client, f"{root}/hcmUI/CandidateExperience/en/sites/{site}",
+                      headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html"})
+    if r is None or r.status_code != 200:
+        return None
+    return _or_site_number_from_page(r.text)
+
+
+
+
+def _or_tenants(path: Path) -> dict[str, dict[str, Any]]:
+    """oracle.csv grouped by host: API root, known site numbers (lower-case), one known site, clean name."""
+    out: dict[str, dict[str, Any]] = {}
+    with path.open(newline="", encoding="utf-8") as fh:
+        for r in csv.DictReader(fh):
+            url = (r.get("url") or "").strip()
+            if not url.startswith("http"):
+                continue
+            root, site = _normalize_oracle_target(url)
+            host = (urlparse(root).hostname or "").lower()
+            if not host:
+                continue
+            g = out.setdefault(host, {"host": host, "root": root, "sites": set(), "known": [],
+                                      "known_site": site, "names": [], "name": ""})
+            g["sites"].add(site.lower())
+            if site not in g["known"]:
+                g["known"].append(site)
+            g["names"].append(r.get("name") or "")
+    for g in out.values():
+        g["name"] = _or_company_name(g["names"], g["host"])
+    return out
+
+
+async def _or_sig(client: httpx.AsyncClient, root: str, site: str) -> tuple[str, tuple[Any, str] | None]:
+    """("ok", (TotalJobsCount, first requisition Id)) | ("throttled"|"error", None)."""
+    r = await _hb_get(client, f"{root}/hcmRestApi/resources/latest/recruitingCEJobRequisitions",
+                      headers=_OR_HEADERS,
+                      params={"onlyData": "true", "expand": "requisitionList",
+                              "finder": f"findReqs;siteNumber={site},limit=1,offset=0"})
+    if r is None:
+        return "error", None
+    if _hb_throttled(r):
+        return "throttled", None
+    if r.status_code != 200:
+        return "error", None
+    try:
+        data = r.json()
+    except ValueError:
+        return "error", None
+    if not isinstance(data, dict):
+        return "error", None
+    reqs, total = _or_unwrap(data)
+    first = str(reqs[0].get("Id") or "") if reqs and isinstance(reqs[0], dict) else ""
+    return "ok", (total, first)
+
+
+async def probe_oracle_sites(db: sqlite3.Connection, client: httpx.AsyncClient, *,
+                             budget: int | None = None, tenants: list[str] | None = None,
+                             dry_run: bool = False, canada_only: bool = False,
+                             force: bool = False, verbose: bool = False) -> tuple[int, int]:
+    """Ask every Oracle tenant for its career sites (recruitingCESites; guess CX_n when that fails)
+    and add the sites we don't poll to oracle.csv. A site whose (job count, first job id) equals a
+    bogus site's or our known site's is an alias and skipped. `budget` = tenants this call.
+    State: orsites:{host} and orsite:{host}/{site} = "{status}|{iso}". Returns (requests, sites added)."""
+    budget = OR_TENANTS_PER_PASS if budget is None else budget
+    path = REPO / CONFIGS["oracle"]["csv"]
+    if budget <= 0 or not path.exists():
+        return 0, 0
+    groups = _or_tenants(path)
+    if tenants:
+        want = {t.strip().lower() for t in tenants if t.strip()}
+        groups = {h: g for h, g in groups.items() if h in want or h.split(".")[0] in want}
+    ca_hosts = _canadian_hosts(db, "oraclecloud.com")
+
+    def canadian(h: str) -> bool:
+        return h in ca_hosts or _is_ca_software_company(groups[h]["name"])
+
+    order = sorted(groups, key=lambda h: (0 if canadian(h) else 1, h))
+    if canada_only:
+        order = [h for h in order if canadian(h)]
+    state = {**_hb_state(db, "orsites:"), **_hb_state(db, "orsite:")}
+    if not force:
+        order = [h for h in order if not _hb_fresh(state.get(f"orsites:{h}"), OR_RECHECK_DAYS)]
+    order = order[:budget]
+    if not order:
+        return 0, 0
+
+    sem = asyncio.Semaphore(HB_CONCURRENCY)
+    counts = {"sent": 0, "found": 0}
+    pending: list[tuple[str, str]] = []
+
+    async def one(host: str) -> None:
+        g = groups[host]
+        root = g["root"]
+        ca = canadian(host)
+        async with sem:
+            r = await _hb_get(client, f"{root}/hcmRestApi/resources/latest/recruitingCESites",
+                              headers=_OR_HEADERS, params={"onlyData": "true", "limit": "100"})
+            counts["sent"] += 1
+            if r is None or _hb_throttled(r):
+                log_line(f"{'hidden':16} {host}: site list blocked/unreachable, retry next pass")
+                return
+            listed: list[tuple[str, str]] = []
+            if r.status_code == 200:
+                try:
+                    items = (r.json() or {}).get("items") or []
+                except (ValueError, AttributeError):
+                    items = []
+                for it in items:
+                    if isinstance(it, dict) and it.get("SiteNumber"):
+                        desc = f"{it.get('SiteCode') or ''} {it.get('SiteName') or ''}".strip()
+                        listed.append((str(it["SiteNumber"]), desc))
+            source = "listed" if listed else "guess"
+            # Our rows may name a site (/sites/Ford-Model-e) instead of its number; learn the
+            # number from the page so a listed CX_5001 counts as already polled.
+            known_nums: list[str] = []
+            for ksite in g["known"]:
+                if _OR_SITE_NUMBER_OK.fullmatch(ksite):
+                    known_nums.append(ksite)
+                    continue
+                num = await _or_resolve_site(client, root, ksite)
+                counts["sent"] += 1
+                if num:
+                    g["sites"].add(num.lower())
+                    known_nums.append(num)
+            todo: list[tuple[str, str]] = []
+            for site, desc in (listed or [(s, "") for s in OR_GUESS_SITES]):
+                low = site.lower()
+                if low in g["sites"] or (desc and OR_SITE_DENY.search(desc)):
+                    continue
+                if not force and _hb_fresh(state.get(f"orsite:{host}/{low}"), OR_RECHECK_DAYS):
+                    continue
+                todo.append((site, desc))
+            if todo:
+                bs, base_sig = await _or_sig(client, root, OR_BOGUS_SITE)
+                counts["sent"] += 1
+                if bs == "throttled":
+                    log_line(f"{'hidden':16} {host}: throttled, retry next pass")
+                    return
+                # Compare with EVERY site we poll, not just the first one.
+                mirrors: set[tuple[Any, str]] = {base_sig} if base_sig else set()
+                for ksite in dict.fromkeys(known_nums):
+                    ks, ksig = await _or_sig(client, root, ksite)
+                    counts["sent"] += 1
+                    if ks == "throttled":
+                        log_line(f"{'hidden':16} {host}: throttled, retry next pass")
+                        return
+                    if ksig:
+                        mirrors.add(ksig)
+                for site, desc in todo:
+                    await asyncio.sleep(HB_GAP)
+                    st, sig = await _or_sig(client, root, site)
+                    counts["sent"] += 1
+                    if st == "throttled":
+                        log_line(f"{'hidden':16} {host}: throttled at {site}, retry next pass")
+                        return
+                    if st != "ok" or sig is None:
+                        status = "error"
+                    elif source == "listed":  # the site exists; only skip exact mirrors with jobs
+                        status = "alias" if (sig[0] or 0) > 0 and sig in mirrors else "board"
+                    else:  # guessed: anything matching the fallback or a polled site, or empty, is not proof
+                        status = "alias" if sig in mirrors or not (sig[0] or 0) else "board"
+                    if (status == "board" and counts["found"] >= OR_MAX_ADDS_PER_PASS
+                            and not ca and not HB_INTERN_TEXT.search(desc)):
+                        status = "deferred"  # not stored → retried next pass
+                    if verbose:
+                        log_line(f"{'hidden':16} {host} {site} [{desc}]: {status} {sig}")
+                    now = _hb_now()
+                    if status == "board":
+                        name = f"{g['name']} ({_hb_label(desc, site)})"
+                        url = f"{root}/hcmUI/CandidateExperience/en/sites/{site}"
+                        result = "hidden board added (CA)" if ca else "hidden board added"
+                        if dry_run:
+                            log_line(f"{'hidden':16} would add {name}: {url} ({sig[0]} jobs)")
+                        else:
+                            _append_list_row_raw("oracle", name, {"slug": url, "url": url})
+                            g["sites"].add(site.lower())
+                            _log_discovered([now, name, "", HB_SEEN_VIA, result, "oracle", url])
+                        counts["found"] += 1
+                    if status not in ("error", "deferred"):
+                        pending.append((f"orsite:{host}/{site.lower()}", f"{status}|{now}"))
+            pending.append((f"orsites:{host}", f"{source}|{_hb_now()}"))
+
+    results = await asyncio.gather(*(one(h) for h in order), return_exceptions=True)
+    for host, res in zip(order, results):
+        if isinstance(res, Exception):
+            log_line(f"{'hidden':16} {host}: {type(res).__name__}: {res}")
+    _hb_put(db, pending, dry_run)
+    return counts["sent"], counts["found"]
+
+# --- Workday board names from the Common Crawl archive -----------------------------------
+# Common Crawl keeps every URL it fetched; bmo.wd3.myworkdayjobs.com/Privileged shows up in
+# CC-MAIN-2026-34 and -21. Names found here are stored as ccsite:{tenant}/{site} and tried
+# first by probe_workday_sites(), which does the real exists/alias check.
+CC_COLLINFO = "https://index.commoncrawl.org/collinfo.json"
+CC_INDEXES = 6               # newest snapshots queried per tenant
+CC_TENANTS_PER_RUN = 25      # default tenants per call (the weekly timer passes --budget)
+CC_RECHECK_DAYS = 30         # re-scan a tenant after this long
+CC_GAP = 2.0                 # s between Common Crawl requests (they ask for low volume)
+CC_TIMEOUT = 90.0            # s per request; their 504s take ~60 s
+CC_LIMIT = 5000              # URLs per tenant per snapshot
+CC_RETRIES = 2               # extra tries after a 5xx/timeout
+CC_RUN_FAILS = 12            # failed queries in one run → stop the run (service is down)
+_CC_HEADERS = {"User-Agent": "ats-scrapers hidden-board finder (low volume)", "Accept": "application/json"}
+_CC_LOCALE = re.compile(r"^[a-z]{2}-[A-Za-z]{2}$")
+_CC_NOT_SITE = re.compile(r"^(wday|job|jobs|robots\.txt|favicon\.ico|sitemap.*|[a-z]{2}|.*\..*)$", re.I)  # [a-z]{2} = bare locale (/es/...)
+
+
+def _cc_archived_sites(db: sqlite3.Connection) -> dict[str, list[str]]:
+    """{workday tenant: [board names seen in the archive]} from discover_state ccsite: rows."""
+    out: dict[str, list[str]] = {}
+    for k, v in db.execute("SELECT k, v FROM discover_state WHERE k LIKE 'ccsite:%'"):
+        tenant = k[len("ccsite:"):].split("/", 1)[0]
+        site = (v or "").split("|", 1)[0]
+        if tenant and site:
+            out.setdefault(tenant, []).append(site)
+    return out
+
+
+def _cc_sites_from_urls(urls: list[str], host: str) -> dict[str, str]:
+    """{lower-case board name: name as first seen} from archived URLs on one Workday host."""
+    out: dict[str, str] = {}
+    for u in urls:
+        p = urlparse(u)
+        if (p.hostname or "").lower() != host:
+            continue
+        segs = [s for s in p.path.split("/") if s]
+        if segs and _CC_LOCALE.match(segs[0]):
+            segs.pop(0)
+        if not segs or _CC_NOT_SITE.match(segs[0]):
+            continue
+        out.setdefault(segs[0].lower(), segs[0])
+    return out
+
+
+async def _cc_indexes(client: httpx.AsyncClient) -> list[str]:
+    r = await _hb_get(client, CC_COLLINFO, headers=_CC_HEADERS, timeout=CC_TIMEOUT)
+    if r is None or r.status_code != 200:
+        return []
+    try:
+        data = r.json()
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [c["cdx-api"] for c in data[:CC_INDEXES] if isinstance(c, dict) and c.get("cdx-api")]
+
+
+async def _cc_query(client: httpx.AsyncClient, api: str, host: str) -> tuple[str, list[str]]:
+    """("ok", urls) — 404 means no captures, so ("ok", []) — or ("fail", []) after retries."""
+    for attempt in range(CC_RETRIES + 1):
+        r = await _hb_get(client, api, headers=_CC_HEADERS, timeout=CC_TIMEOUT,
+                          params={"url": f"{host}/*", "output": "json", "fl": "url", "limit": str(CC_LIMIT)})
+        if r is not None and r.status_code == 404:
+            return "ok", []
+        if r is not None and r.status_code == 200:
+            urls: list[str] = []
+            for line in r.text.splitlines():
+                try:
+                    u = json.loads(line).get("url")
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(u, str) and u:
+                    urls.append(u)
+            return "ok", urls
+        if attempt < CC_RETRIES:
+            await asyncio.sleep(CC_GAP * (attempt + 2))
+    return "fail", []
+
+
+async def mine_archive_workday(db: sqlite3.Connection, client: httpx.AsyncClient, *,
+                               budget: int | None = None, tenants: list[str] | None = None,
+                               dry_run: bool = False, canada_only: bool = False, force: bool = False,
+                               verbose: bool = False, max_seconds: float | None = None) -> tuple[int, int]:
+    """Look up every Workday tenant in the newest CC_INDEXES Common Crawl snapshots and store the
+    board names we don't poll as ccsite:{tenant}/{site} = "{Site}|{iso}". A tenant is marked done
+    (ccscan:{tenant}.{instance} = "done|{iso}|{n}") only when most snapshots answered, so a flaky
+    run is redone later. Canadian tenants first. Returns (snapshot queries, new names stored)."""
+    budget = CC_TENANTS_PER_RUN if budget is None else budget
+    path = REPO / CONFIGS["workday"]["csv"]
+    if budget <= 0 or not path.exists():
+        return 0, 0
+    groups = _wd_tenants(path)
+    if tenants:
+        want = {t.strip().lower() for t in tenants if t.strip()}
+        groups = {k: v for k, v in groups.items() if k[0] in want}
+    ca_tenants = _wd_canadian_tenants(db)
+
+    def canadian(k: tuple[str, str]) -> bool:
+        return k[0] in ca_tenants or _is_ca_software_company(groups[k]["name"])
+
+    order = sorted(groups, key=lambda k: (0 if canadian(k) else 1, k))
+    if canada_only:
+        order = [k for k in order if canadian(k)]
+    state = _hb_state(db, "ccscan:")
+    if not force:
+        order = [k for k in order if not _hb_fresh(state.get(f"ccscan:{k[0]}.{k[1]}"), CC_RECHECK_DAYS)]
+    order = order[:budget]
+    if not order:
+        return 0, 0
+    indexes = await _cc_indexes(client)
+    if not indexes:
+        log_line(f"{'archive':16} Common Crawl index list unavailable, try later")
+        return 1, 0
+    deadline = time.monotonic() + max_seconds if max_seconds else None
+    queries = new_names = fails = 0
+    known_cc = {(t, s.lower()) for t, sites in _cc_archived_sites(db).items() for s in sites}
+    for k in order:
+        if deadline and time.monotonic() > deadline:
+            log_line(f"{'archive':16} time limit reached, the rest next run")
+            break
+        if fails >= CC_RUN_FAILS:
+            log_line(f"{'archive':16} Common Crawl failing ({fails} queries), stopping this run")
+            break
+        t = groups[k]
+        host = f"{t['tenant']}.{t['instance']}.myworkdayjobs.com"
+        found: dict[str, str] = {}
+        ok = 0
+        for api in indexes:
+            await asyncio.sleep(CC_GAP)
+            status, urls = await _cc_query(client, api, host)
+            queries += 1
+            if status == "ok":
+                ok += 1
+                for low, site in _cc_sites_from_urls(urls, host).items():
+                    found.setdefault(low, site)
+            else:
+                fails += 1
+        now = _hb_now()
+        rows: list[tuple[str, str]] = []
+        names = [s for low, s in found.items()
+                 if low not in t["sites"] and (t["tenant"], low) not in known_cc
+                 and not WD_SITE_DENY.search(_wd_site_core(t["tenant"], s))]
+        for s in names:
+            rows.append((f"ccsite:{t['tenant']}/{s.lower()}", f"{s}|{now}"))
+            known_cc.add((t["tenant"], s.lower()))
+            if verbose or dry_run:
+                log_line(f"{'archive':16} {host}: /{s} is in the archive, not in our list")
+        new_names += len(names)
+        if ok * 2 > len(indexes):  # most snapshots answered → done for CC_RECHECK_DAYS
+            rows.append((f"ccscan:{t['tenant']}.{t['instance']}", f"done|{now}|{len(names)}"))
+        _hb_put(db, rows, dry_run)  # saved per tenant so a killed run keeps its progress
+    return queries, new_names
 
 
 def _append_list_row_raw(ats: str, name: str, row: dict[str, str]) -> None:
@@ -5001,6 +5792,7 @@ async def run_discover(timeout: float) -> list[dict[str, Any]]:
 
     started = time.monotonic()
     hidden = 0
+    hidden_other = 0
     db = connect()
     _discover_tables(db)
     _careers_cache(db)
@@ -5145,11 +5937,23 @@ async def run_discover(timeout: float) -> list[dict[str, Any]]:
                     log_line(f"{'discover':16} {hidden} hidden Workday boards added ({probed} probes)")
             except Exception as exc:  # noqa: BLE001 — discovery must keep running
                 log_line(f"{'discover':16} hidden Workday boards: {exc}")
+        # 6. Hidden Avature portals / Oracle sites: these ATSes list their own boards.
+        for what, probe in (("Avature portals", probe_avature_portals), ("Oracle sites", probe_oracle_sites)):
+            if time.monotonic() - started >= WD_SITE_SKIP_AFTER_S:
+                break
+            try:
+                sent_n, found_n = await probe(db, client)
+                hidden_other += found_n
+                if found_n:
+                    log_line(f"{'discover':16} {found_n} hidden {what} found ({sent_n} requests)")
+            except Exception as exc:  # noqa: BLE001 — discovery must keep running
+                log_line(f"{'discover':16} hidden {what}: {exc}")
     db.close()
     log_line(f"{'discover':16} {requests} LinkedIn pages, {board_seen['workopolis']} Workopolis, "
              f"{board_seen['jobbank']} Job Bank and {newgrad_seen} new-grad list software jobs, {seen_new} new companies; "
              f"{placed} added to ATS lists, {careers} careers pages found, {queued} queued for web search; "
-             f"{harvested} boards added from job links, {hidden} hidden Workday boards")
+             f"{harvested} boards added from job links, {hidden} hidden Workday boards, "
+             f"{hidden_other} hidden Avature/Oracle boards+portals")
     return []
 
 

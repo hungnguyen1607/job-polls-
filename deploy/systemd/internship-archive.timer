@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Common Crawl hidden-board scan weekly
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

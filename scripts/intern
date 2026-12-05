@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# intern: one-word control for the internship pipeline.   intern help
+set -uo pipefail
+REPO="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+PY="$REPO/.venv/bin/python"
+UNITDIR="$HOME/.config/systemd/user"
+WATCHERS=(fast canada bigtech big_ats small_ats outreach)
+TIMERS=(internship-health.timer internship-archive.timer)
+SWEEP=internship-discover-sweep.service
+sc() { systemctl --user "$@"; }
+watch_units() { for w in "${WATCHERS[@]}"; do echo "internship-watch@$w.service"; done; }
+need_py() { [ -x "$PY" ] || { echo "missing $PY" >&2; exit 1; }; }
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  start)
+    for t in "${TIMERS[@]}"; do
+      [ -f "$UNITDIR/$t" ] || { echo "$t not installed; run: intern install" >&2; exit 1; }
+    done
+    echo "note: the health timer pushes queued phone alerts (5 per run)"
+    sc start --no-block $(watch_units) "$SWEEP" "${TIMERS[@]}" || exit 1
+    sleep 2; "$0" status ;;
+  stop)
+    sc stop "${TIMERS[@]}" "$SWEEP" 'internship-watch@*'
+    "$0" status ;;
+  restart)
+    sc restart --no-block $(watch_units) "$SWEEP"; sleep 2; "$0" status ;;
+  status)
+    for u in $(watch_units) "$SWEEP" internship-feed.service "${TIMERS[@]}"; do
+      s=$(sc show "$u" -p LoadState,ActiveState,ActiveEnterTimestamp,MemoryCurrent --value 2>/dev/null | paste -sd'|')
+      IFS='|' read -r load act since mem <<<"$s"
+      [ "$load" = "not-found" ] && { printf '%-40s not installed\n' "$u"; continue; }
+      m=""; [[ "$mem" =~ ^[0-9]+$ ]] && m="$((mem/1048576))M"
+      printf '%-40s %-9s %s %s\n' "$u" "$act" "${since:+since $since}" "$m"
+    done
+    sc list-timers 'internship-*' --no-pager 2>/dev/null | head -4 ;;
+  logs)
+    if [ -n "${1:-}" ]; then sc status >/dev/null 2>&1; exec journalctl --user -f -u "internship-watch@$1.service"
+    else exec journalctl --user -f -u 'internship-*'; fi ;;
+  probe)
+    need_py; cd "$REPO"
+    if [ -n "${1:-}" ]; then exec "$PY" scripts/probe_hidden_boards.py --company "$1" "${@:2}"
+    else exec "$PY" scripts/probe_hidden_boards.py --canada-only --budget 30; fi ;;
+  archive)
+    need_py; cd "$REPO"
+    exec "$PY" scripts/probe_hidden_boards.py --archive --canada-only --budget 20 --max-minutes 30 ;;
+  pushes)
+    need_py; cd "$REPO"
+    exec "$PY" - <<'PYEOF'
+import sys
+sys.path.insert(0, ".")
+from scripts import health_check as h
+h.push = lambda title, body, **kw: print("WOULD PUSH:", title, "|", body.replace("\n", " "))
+state = h.load_state()   # in memory only; save_state() is never called
+print(h.notify_hidden_boards(state), "pushes would be sent on the next real health check")
+PYEOF
+    ;;
+  install)
+    mkdir -p "$UNITDIR" "$HOME/.local/bin"
+    cp --update=none "$REPO"/deploy/systemd/internship-archive.{service,timer} "$UNITDIR"/
+    sc daemon-reload
+    ln -sf "$REPO/scripts/intern" "$HOME/.local/bin/intern"
+    line='complete -W "start stop restart status logs probe archive pushes install boot noboot help" intern'
+    grep -qxF "$line" "$HOME/.bashrc" 2>/dev/null || echo "$line" >> "$HOME/.bashrc"
+    echo "installed. open a new shell for tab completion." ;;
+  boot)   sc enable $(watch_units) "$SWEEP" "${TIMERS[@]}" ;;
+  noboot) sc disable $(watch_units) "$SWEEP" "${TIMERS[@]}" ;;
+  help|*)
+    cat <<'H'
+intern start      start watchers + discover sweep + health & archive timers
+intern stop       stop all of them
+intern restart    restart watchers + sweep (after code/CSV edits)
+intern status     what is running, memory, next timer runs
+intern logs [w]   follow logs (optionally one watcher: canada, fast, ...)
+intern probe [co] hidden-board probe now (optionally one company)
+intern archive    Common Crawl scan now
+intern pushes     preview pending phone pushes, sends nothing
+intern install    install archive timer + put `intern` on PATH
+intern boot       start everything at login (noboot undoes)
+H
+    ;;
+esac
